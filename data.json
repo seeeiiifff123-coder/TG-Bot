@@ -1,0 +1,12 @@
+{
+    "keys": {},
+    "users": {
+        "8084315215": {
+            "expires_at": 9999999999,
+            "sniped_count": 0,
+            "pattern": "حرف_رقم_حرف",
+            "auto_claim": true,
+            "accounts": {}
+        }
+    }
+}
