@@ -33,9 +33,34 @@ API_HASH = os.getenv("API_HASH", "b18441a1ff607e10a989891a5462e627")
 
 DATA_FILE = "data.json"
 BACKUP_FILE = "cloud_backup.json"
+DEFAULT_PATTERN = "حرف1_رقم_حرف1"
 
 
 # ================= إدارة قاعدة البيانات والحفظ السحابي =================
+def normalize_user_record(user_obj, user_id):
+    if not isinstance(user_obj, dict):
+        user_obj = {}
+
+    raw_patterns = user_obj.get("patterns")
+    if isinstance(raw_patterns, list):
+        cleaned = [str(p).strip() for p in raw_patterns if str(p).strip()]
+    else:
+        cleaned = []
+
+    if not cleaned:
+        single_pat = str(user_obj.get("pattern") or DEFAULT_PATTERN).strip()
+        cleaned = parse_patterns_input(single_pat) or [DEFAULT_PATTERN]
+
+    return {
+        "expires_at": 9999999999 if int(user_id) == OWNER_ID else user_obj.get("expires_at", 0),
+        "sniped_count": user_obj.get("sniped_count", 0),
+        "patterns": cleaned,
+        "pattern": cleaned[0],
+        "auto_claim": bool(user_obj.get("auto_claim", True)),
+        "accounts": user_obj.get("accounts", {}) if isinstance(user_obj.get("accounts"), dict) else {}
+    }
+
+
 def load_data():
     for path in (DATA_FILE, BACKUP_FILE):
         if os.path.exists(path):
@@ -43,20 +68,20 @@ def load_data():
                 with open(path, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
                     if isinstance(loaded, dict) and "users" in loaded:
-                        return loaded
+                        normalized_users = {}
+                        for uid_key, u_val in loaded.get("users", {}).items():
+                            normalized_users[str(uid_key)] = normalize_user_record(u_val, uid_key)
+                        return {
+                            "keys": loaded.get("keys", {}) if isinstance(loaded.get("keys"), dict) else {},
+                            "users": normalized_users
+                        }
             except Exception:
                 continue
 
     default_data = {
         "keys": {},
         "users": {
-            str(OWNER_ID): {
-                "expires_at": 9999999999,
-                "sniped_count": 0,
-                "pattern": "حرف1_رقم_حرف1",
-                "auto_claim": True,
-                "accounts": {}
-            }
+            str(OWNER_ID): normalize_user_record({}, OWNER_ID)
         }
     }
     save_data(default_data)
@@ -78,16 +103,12 @@ db = load_data()
 def ensure_user(user_id):
     uid = str(user_id)
     if uid not in db["users"]:
-        db["users"][uid] = {
-            "expires_at": 9999999999 if user_id == OWNER_ID else 0,
-            "sniped_count": 0,
-            "pattern": "حرف1_رقم_حرف1",
-            "auto_claim": True,
-            "accounts": {}
-        }
+        db["users"][uid] = normalize_user_record({}, user_id)
         save_data(db)
-    elif user_id == OWNER_ID:
-        db["users"][uid]["expires_at"] = 9999999999
+    else:
+        db["users"][uid] = normalize_user_record(db["users"][uid], user_id)
+        if int(user_id) == OWNER_ID:
+            db["users"][uid]["expires_at"] = 9999999999
 
 
 def is_authorized(user_id):
@@ -97,6 +118,18 @@ def is_authorized(user_id):
     if uid not in db["users"]:
         return False
     return db["users"][uid].get("expires_at", 0) > time.time()
+
+
+def parse_patterns_input(raw_text):
+    if not raw_text:
+        return []
+    parts = re.split(r"[,\n،|]+", str(raw_text))
+    result = []
+    for p in parts:
+        item = p.strip()
+        if item and item not in result:
+            result.append(item)
+    return result
 
 
 # ================= متغيرات التشغيل بالذاكرة =================
@@ -193,17 +226,22 @@ async def get_current_account_username(client):
 # ================= محرك الصيد (Sniper Worker) =================
 async def sniper_worker(user_id, phone, session_str):
     uid = str(user_id)
+    ensure_user(user_id)
+
     if user_id not in live_logs:
         live_logs[user_id] = {}
 
     live_logs[user_id][phone] = {
         "current": "جاري الاتصال...",
+        "active_pattern": "-",
         "attempts": 0,
         "status": "يربط الحساب 🔄",
         "history": deque(maxlen=6)
     }
 
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+    pattern_idx = 0
+
     try:
         await client.connect()
         if not await client.is_user_authorized():
@@ -218,7 +256,7 @@ async def sniper_worker(user_id, phone, session_str):
                 f"ℹ️ الحساب `{phone}` عليه يوزر حالي `@{existing_username}`. في حال صيد يوزر جديد مع تفعيل التثبيت التلقائي سيتم استبداله."
             )
 
-        live_logs[user_id][phone]["status"] = "شغال يصيد 🟢"
+        live_logs[user_id][phone]["status"] = "شغال يصيد (عدة أنماط) 🟢"
 
         while True:
             if not is_authorized(user_id):
@@ -226,11 +264,16 @@ async def sniper_worker(user_id, phone, session_str):
                 await bot.send_message(user_id, "⏰ انتهت مدة مفتاح التفعيل الخاص بك! توقف الصيد تلقائياً.")
                 break
 
-            pattern = db["users"][uid].get("pattern", "حرف1_رقم_حرف1")
+            ensure_user(user_id)
+            user_patterns = db["users"][uid].get("patterns") or [DEFAULT_PATTERN]
+            pattern = user_patterns[pattern_idx % len(user_patterns)]
+            pattern_idx += 1
+
             auto_claim = db["users"][uid].get("auto_claim", True)
             username = generate_from_pattern(pattern)
 
             live_logs[user_id][phone]["current"] = f"@{username}"
+            live_logs[user_id][phone]["active_pattern"] = pattern
             live_logs[user_id][phone]["attempts"] += 1
             now_str = datetime.now().strftime("%H:%M:%S")
 
@@ -240,7 +283,7 @@ async def sniper_worker(user_id, phone, session_str):
                     if auto_claim:
                         current_user = await get_current_account_username(client)
                         if current_user and current_user.lower() == username.lower():
-                            live_logs[user_id][phone]["history"].appendleft(f"ℹ️ @{username} (مثبت مسبقاً) [{now_str}]")
+                            live_logs[user_id][phone]["history"].appendleft(f"ℹ️ @{username} [{pattern}] (مثبت مسبقاً) [{now_str}]")
                             await asyncio.sleep(1.2)
                             continue
 
@@ -248,60 +291,62 @@ async def sniper_worker(user_id, phone, session_str):
                         db["users"][uid]["sniped_count"] = db["users"][uid].get("sniped_count", 0) + 1
                         save_data(db)
 
-                        live_logs[user_id][phone]["history"].appendleft(f"✅ @{username} (تم التثبيت!) [{now_str}]")
+                        live_logs[user_id][phone]["history"].appendleft(f"✅ @{username} [{pattern}] (تم التثبيت!) [{now_str}]")
                         live_logs[user_id][phone]["status"] = f"صاد @{username} وتوقف لحمايته 🏆"
 
                         replaced_note = f"\n🔄 **تم استبدال اليوزر السابق:** `@{current_user}`" if current_user else ""
                         msg = (
                             f"🎉 **مبروك! تم صيد وتثبيت يوزر جديد بنجاح!**\n\n"
                             f"🔹 **اليوزر:** @{username}\n"
+                            f"🔣 **النمط المطابق:** `{pattern}`\n"
                             f"📱 **تم التثبيت على الحساب:** `{phone}`{replaced_note}\n"
                             f"🎯 **عدد المحاولات:** `{live_logs[user_id][phone]['attempts']}`\n\n"
                             f"ℹ️ *تم إيقاف الصيد على هذا الرقم تلقائياً حتى لا يتم استبدال اليوزر الجديد.*"
                         )
                         await bot.send_message(user_id, msg)
                         if user_id != OWNER_ID:
-                            await bot.send_message(OWNER_ID, f"🔔 المستخدم `{user_id}` صاد اليوزر @{username} على الحساب `{phone}`!")
+                            await bot.send_message(OWNER_ID, f"🔔 المستخدم `{user_id}` صاد اليوزر @{username} بالنمط `{pattern}` على الحساب `{phone}`!")
                         break
                     else:
                         if username not in found_cache:
                             found_cache.add(username)
                             db["users"][uid]["sniped_count"] = db["users"][uid].get("sniped_count", 0) + 1
                             save_data(db)
-                            live_logs[user_id][phone]["history"].appendleft(f"🟢 @{username} (متاح!) [{now_str}]")
+                            live_logs[user_id][phone]["history"].appendleft(f"🟢 @{username} [{pattern}] (متاح!) [{now_str}]")
 
                             msg = (
                                 f"🚨 **لقطة! يوزر متاح للصيد الآن:**\n\n"
                                 f"🔹 **اليوزر المتاح:** @{username}\n"
+                                f"🔣 **النمط المطابق:** `{pattern}`\n"
                                 f"📱 **بواسطة فحص الحساب:** `{phone}`\n"
                                 f"⚙️ **وضع التثبيت التلقائي:** معطل (إشعار فقط)"
                             )
                             await bot.send_message(user_id, msg)
                 else:
-                    live_logs[user_id][phone]["history"].appendleft(f"❌ @{username} (مأخوذ) [{now_str}]")
+                    live_logs[user_id][phone]["history"].appendleft(f"❌ @{username} [{pattern}] (مأخوذ) [{now_str}]")
 
             except FloodWaitError as e:
                 live_logs[user_id][phone]["status"] = f"استراحة FloodWait ({e.seconds} ث) ⏳"
                 live_logs[user_id][phone]["history"].appendleft(f"⏳ حظر مؤقت {e.seconds}ث [{now_str}]")
                 await asyncio.sleep(e.seconds + 2)
-                live_logs[user_id][phone]["status"] = "شغال يصيد 🟢"
+                live_logs[user_id][phone]["status"] = "شغال يصيد (عدة أنماط) 🟢"
             except UsernamePurchaseAvailableError:
-                live_logs[user_id][phone]["history"].appendleft(f"💎 @{username} (مزاد Fragment) [{now_str}]")
+                live_logs[user_id][phone]["history"].appendleft(f"💎 @{username} [{pattern}] (مزاد Fragment) [{now_str}]")
             except UsernameOccupiedError:
-                live_logs[user_id][phone]["history"].appendleft(f"❌ @{username} (مأخوذ) [{now_str}]")
+                live_logs[user_id][phone]["history"].appendleft(f"❌ @{username} [{pattern}] (مأخوذ) [{now_str}]")
             except UsernameInvalidError:
-                live_logs[user_id][phone]["history"].appendleft(f"🚫 @{username} (محظور من تليجرام) [{now_str}]")
+                live_logs[user_id][phone]["history"].appendleft(f"🚫 @{username} [{pattern}] (محظور من تليجرام) [{now_str}]")
             except RPCError as e:
                 err_name = e.__class__.__name__
                 if "Purchase" in err_name or "FRAGMENT" in str(e).upper():
-                    live_logs[user_id][phone]["history"].appendleft(f"💎 @{username} (مزاد Fragment) [{now_str}]")
+                    live_logs[user_id][phone]["history"].appendleft(f"💎 @{username} [{pattern}] (مزاد Fragment) [{now_str}]")
                 else:
-                    live_logs[user_id][phone]["history"].appendleft(f"❌ @{username} (مرفوض) [{now_str}]")
+                    live_logs[user_id][phone]["history"].appendleft(f"❌ @{username} [{pattern}] (مرفوض) [{now_str}]")
             except (ConnectionError, OSError):
                 live_logs[user_id][phone]["status"] = "إعادة اتصال بالسيرفر 🔄"
                 await asyncio.sleep(3)
                 await client.connect()
-                live_logs[user_id][phone]["status"] = "شغال يصيد 🟢"
+                live_logs[user_id][phone]["status"] = "شغال يصيد (عدة أنماط) 🟢"
             except Exception:
                 await asyncio.sleep(1.5)
 
@@ -335,7 +380,8 @@ def get_main_menu(user_id):
     u_data = db["users"][uid]
 
     auto_status = "مفعل ✅ (يثبت في الحساب)" if u_data.get("auto_claim", True) else "معطل ❌ (يرسل رسالة فقط)"
-    pattern = u_data.get("pattern", "حرف1_رقم_حرف1")
+    patterns_list = u_data.get("patterns") or [DEFAULT_PATTERN]
+    patterns_preview = " | ".join(patterns_list[:3]) + (" ..." if len(patterns_list) > 3 else "")
     acc_count = len(u_data.get("accounts", {}))
     running_count = len([t for t in active_tasks.get(user_id, {}).values() if not t.done()])
 
@@ -351,14 +397,14 @@ def get_main_menu(user_id):
         f"⏳ **صلاحية الاشتراك:** `{exp_text}`\n"
         f"🏆 **اليوزرات المصيدة:** `{u_data.get('sniped_count', 0)}`\n"
         f"📱 **الأرقام المضافة:** `{acc_count}` (يعمل منها الآن: `{running_count}`)\n"
-        f"🔣 **النمط الحالي:** `{pattern}`\n"
+        f"🔣 **الأنماط ({len(patterns_list)}):** `{patterns_preview}`\n"
         f"⚙️ **التثبيت التلقائي:** {auto_status}\n"
     )
 
     buttons = [
         [Button.inline("🚀 بدء الصيد", b"start_snipe_menu"), Button.inline("🛑 إيقاف الصيد", b"stop_snipe")],
         [Button.inline("📡 Live Check (فحص حي)", b"live_check")],
-        [Button.inline("🔣 تحديد نمط اليوزرات", b"set_pattern"), Button.inline("⚙️ التثبيت التلقائي", b"toggle_claim")],
+        [Button.inline("🔣 إدارة الأنماط (متعدد)", b"set_pattern"), Button.inline("⚙️ التثبيت التلقائي", b"toggle_claim")],
         [Button.inline("➕ إضافة رقم", b"add_account"), Button.inline("📱 إدارة أرقامي", b"manage_accounts")]
     ]
 
@@ -366,6 +412,33 @@ def get_main_menu(user_id):
         buttons.append([Button.inline("👑 لوحة تحكم الأونر (المفاتيح والمستخدمين)", b"owner_panel")])
 
     return text, buttons
+
+
+def get_patterns_menu(user_id):
+    uid = str(user_id)
+    ensure_user(user_id)
+    patterns_list = db["users"][uid].get("patterns") or [DEFAULT_PATTERN]
+
+    lines = [
+        "🔣 **إدارة أنماط الصيد المتعددة**\n",
+        "البوت يفحص بالدور على كل الأنماط الموجودة في القائمة أدناه:\n"
+    ]
+    for i, pat in enumerate(patterns_list, start=1):
+        lines.append(f"{i}. `{pat}`")
+
+    lines.append(
+        "\n➕ **لإضافة نمط جديد (أو عدة أنماط مفصولة بفاصلة `,` أو سطر جديد):** أرسل النمط الآن.\n"
+        "🔄 **لاستبدال كل الأنماط بقائمة جديدة:** ابدأ رسالتك بـ `استبدال:` متبوعاً بالأنماط."
+    )
+
+    buttons = []
+    for i, pat in enumerate(patterns_list):
+        short_label = pat if len(pat) <= 22 else pat[:20] + ".."
+        buttons.append([Button.inline(f"🗑️ حذف: {short_label}", f"del_pat:{i}".encode())])
+
+    buttons.append([Button.inline("♻️ إعادة ضبط لنمط افتراضي واحد", b"reset_patterns")])
+    buttons.append([Button.inline("🔙 رجوع للقائمة الرئيسية", b"main_menu")])
+    return "\n".join(lines), buttons
 
 
 def get_live_check_view(user_id):
@@ -381,6 +454,7 @@ def get_live_check_view(user_id):
         for phone, info in logs.items():
             lines.append(f"📱 **الحساب:** `{phone}`")
             lines.append(f"▪️ **الحالة:** {info['status']}")
+            lines.append(f"▪️ **النمط الحالي:** `{info.get('active_pattern', '-')}`")
             lines.append(f"▪️ **يجرب الآن:** `{info['current']}` (محاولة رقم `{info['attempts']}`)")
             lines.append("▪️ **آخر المحاولات:**")
             if info["history"]:
@@ -449,19 +523,46 @@ async def message_handler(event):
     state = state_info.get("state")
 
     if state == "awaiting_pattern":
-        new_pattern = (event.text or "").strip()
-        db["users"][str(user_id)]["pattern"] = new_pattern
+        raw_input = (event.text or "").strip()
+        replace_mode = False
+        if raw_input.lower().startswith(("استبدال:", "replace:")):
+            replace_mode = True
+            raw_input = raw_input.split(":", 1)[1].strip()
+
+        new_items = parse_patterns_input(raw_input)
+        if not new_items:
+            await event.respond("❌ لم أتمكن من قراءة نمط صحيح. أرسل نمطاً أو أكثر مفصولاً بفاصلة `,` أو سطر جديد:")
+            return
+
+        ensure_user(user_id)
+        uid = str(user_id)
+        current_list = list(db["users"][uid].get("patterns") or [])
+
+        if replace_mode:
+            updated_list = new_items
+        else:
+            updated_list = current_list
+            for item in new_items:
+                if item not in updated_list:
+                    updated_list.append(item)
+
+        db["users"][uid]["patterns"] = updated_list
+        db["users"][uid]["pattern"] = updated_list[0]
         save_data(db)
         user_states.pop(user_id, None)
 
-        samples = [f"@{generate_from_pattern(new_pattern)}" for _ in range(4)]
-        sample_str = " ، ".join(samples)
+        samples = [
+            f"`{pat}` ⬅️ @{generate_from_pattern(pat)}"
+            for pat in updated_list[:5]
+        ]
 
         await event.respond(
-            f"✅ **تم حفظ النمط بنجاح:** `{new_pattern}`\n"
-            f"🎲 **أمثلة حية لما سيولده البوت الآن:**\n`{sample_str}`\n\n"
-            f"✨ *ملاحظة: يضمن البوت دائماً أن تكون أول خانة حرفاً حتى يقبله تليجرام بدون أخطاء.*",
-            buttons=[[Button.inline("🔙 العودة للقائمة الرئيسية", b"main_menu")]]
+            f"✅ **تم تحديث قائمة الأنماط ({len(updated_list)} نمط):**\n"
+            f"`{' ، '.join(updated_list)}`\n\n"
+            f"🎲 **أمثلة حية لما سيولده البوت من الأنماط:**\n" + "\n".join(samples),
+            buttons=[
+                [Button.inline("🔣 إدارة الأنماط", b"set_pattern"), Button.inline("🔙 القائمة الرئيسية", b"main_menu")]
+            ]
         )
 
     elif state == "awaiting_phone":
@@ -615,21 +716,40 @@ async def callback_handler(event):
 
     elif data == "set_pattern":
         user_states[user_id] = {"state": "awaiting_pattern"}
-        help_text = (
-            "🔣 **تحديد نمط صيد اليوزرات (العادي والمكرر)**\n\n"
-            "✨ **كيف تكتب نمط مكرر (نفس الحرف أو الرقم يتكرر)؟**\n"
-            "ضع رقماً بجانب الكلمة (`حرف1` أو `رقم1`) ليكرر نفس الحرف/الرقم في كل مكان تكتب فيه نفس الرقم، أو اكتب كلمة `مكرر`:\n\n"
-            "📌 **أمثلة للمكرر (انسخ وجرب):**\n"
-            "• `حرف1_رقم_حرف1` ⬅️ يولد مثل: `s_3_s` ، `a_9_a`\n"
-            "• `حرف1_حرف1_رقم1_رقم1` ⬅️ يولد مثل: `d_d_5_5`\n"
-            "• `حرف1_رقم1_رقم1_حرف1` ⬅️ يولد مثل: `k_4_4_k`\n"
-            "• `حرف1 حرف1 حرف1 رقم1 رقم1` ⬅️ بدون فواصل مثل: `mmm77`\n"
-            "• `حرف_مكرر_رقم_مكرر` ⬅️ يولد مثل: `x_x_2_2`\n\n"
-            "📌 **أمثلة للعشوائي المختلف:**\n"
-            "• `حرف_رقم_حرف` ⬅️ حروف مختلفة مثل: `a_5_b`\n"
-            "• `s_رقم1_رقم1` ⬅️ يثبت حرف s ثم رقمين متشابهين مثل: `s_8_8`"
-        )
-        await event.edit(help_text, buttons=[[Button.inline("❌ إلغاء", b"main_menu")]])
+        text, buttons = get_patterns_menu(user_id)
+        await event.edit(text, buttons=buttons)
+
+    elif data.startswith("del_pat:"):
+        try:
+            idx = int(data.split(":", 1)[1])
+        except ValueError:
+            await event.answer("رقم غير صالح", alert=True)
+            return
+
+        patterns_list = list(db["users"][uid].get("patterns") or [])
+        if len(patterns_list) <= 1:
+            await event.answer("⚠️ يجب أن يبقى نمط واحد على الأقل في القائمة.", alert=True)
+            return
+
+        if 0 <= idx < len(patterns_list):
+            removed = patterns_list.pop(idx)
+            db["users"][uid]["patterns"] = patterns_list
+            db["users"][uid]["pattern"] = patterns_list[0]
+            save_data(db)
+            await event.answer(f"تم حذف النمط: {removed}", alert=True)
+
+        user_states[user_id] = {"state": "awaiting_pattern"}
+        text, buttons = get_patterns_menu(user_id)
+        await event.edit(text, buttons=buttons)
+
+    elif data == "reset_patterns":
+        db["users"][uid]["patterns"] = [DEFAULT_PATTERN]
+        db["users"][uid]["pattern"] = DEFAULT_PATTERN
+        save_data(db)
+        await event.answer("تمت إعادة الضبط إلى نمط واحد افتراضي.", alert=True)
+        user_states[user_id] = {"state": "awaiting_pattern"}
+        text, buttons = get_patterns_menu(user_id)
+        await event.edit(text, buttons=buttons)
 
     elif data == "add_account":
         user_states[user_id] = {"state": "awaiting_phone"}
@@ -673,9 +793,10 @@ async def callback_handler(event):
             status_icon = "🟢 شغال" if is_run else "⚪ متوقف"
             buttons.append([Button.inline(f"📱 {ph} ({status_icon})", f"run_snipe:{ph}".encode())])
         buttons.append([Button.inline("🔙 رجوع", b"main_menu")])
+        pats_str = " | ".join(db["users"][uid].get("patterns") or [DEFAULT_PATTERN])
         await event.edit(
             f"🚀 **اختر الحساب الذي تريد بدء الصيد عليه:**\n"
-            f"النمط المحدد حالياً: `{db['users'][uid].get('pattern', 'حرف1_رقم_حرف1')}`",
+            f"الأنماط المحددة حالياً: `{pats_str}`",
             buttons=buttons
         )
 
