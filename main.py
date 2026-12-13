@@ -36,7 +36,19 @@ BACKUP_FILE = "cloud_backup.json"
 DEFAULT_PATTERN = "حرف1_رقم_حرف1"
 
 
-# ================= إدارة قاعدة البيانات والحفظ السحابي =================
+# ================= دوال مساعدة للأنماط =================
+def parse_patterns_input(raw_text):
+    if not raw_text:
+        return []
+    parts = re.split(r"[,\n،|]+", str(raw_text))
+    result = []
+    for p in parts:
+        item = p.strip()
+        if item and item not in result:
+            result.append(item)
+    return result
+
+
 def normalize_user_record(user_obj, user_id):
     if not isinstance(user_obj, dict):
         user_obj = {}
@@ -61,6 +73,7 @@ def normalize_user_record(user_obj, user_id):
     }
 
 
+# ================= إدارة قاعدة البيانات والحفظ السحابي =================
 def load_data():
     for path in (DATA_FILE, BACKUP_FILE):
         if os.path.exists(path):
@@ -118,18 +131,6 @@ def is_authorized(user_id):
     if uid not in db["users"]:
         return False
     return db["users"][uid].get("expires_at", 0) > time.time()
-
-
-def parse_patterns_input(raw_text):
-    if not raw_text:
-        return []
-    parts = re.split(r"[,\n،|]+", str(raw_text))
-    result = []
-    for p in parts:
-        item = p.strip()
-        if item and item not in result:
-            result.append(item)
-    return result
 
 
 # ================= متغيرات التشغيل بالذاكرة =================
@@ -223,7 +224,7 @@ async def get_current_account_username(client):
     return None
 
 
-# ================= محرك الصيد (Sniper Worker) =================
+# ================= محرك الصيد العشوائي عبر كل الأنماط =================
 async def sniper_worker(user_id, phone, session_str):
     uid = str(user_id)
     ensure_user(user_id)
@@ -240,7 +241,6 @@ async def sniper_worker(user_id, phone, session_str):
     }
 
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-    pattern_idx = 0
 
     try:
         await client.connect()
@@ -256,7 +256,7 @@ async def sniper_worker(user_id, phone, session_str):
                 f"ℹ️ الحساب `{phone}` عليه يوزر حالي `@{existing_username}`. في حال صيد يوزر جديد مع تفعيل التثبيت التلقائي سيتم استبداله."
             )
 
-        live_logs[user_id][phone]["status"] = "شغال يصيد (عدة أنماط) 🟢"
+        live_logs[user_id][phone]["status"] = "شغال يصيد (عشوائي على كل الأنماط) 🟢"
 
         while True:
             if not is_authorized(user_id):
@@ -266,8 +266,7 @@ async def sniper_worker(user_id, phone, session_str):
 
             ensure_user(user_id)
             user_patterns = db["users"][uid].get("patterns") or [DEFAULT_PATTERN]
-            pattern = user_patterns[pattern_idx % len(user_patterns)]
-            pattern_idx += 1
+            pattern = random.choice(user_patterns)
 
             auto_claim = db["users"][uid].get("auto_claim", True)
             username = generate_from_pattern(pattern)
@@ -329,7 +328,7 @@ async def sniper_worker(user_id, phone, session_str):
                 live_logs[user_id][phone]["status"] = f"استراحة FloodWait ({e.seconds} ث) ⏳"
                 live_logs[user_id][phone]["history"].appendleft(f"⏳ حظر مؤقت {e.seconds}ث [{now_str}]")
                 await asyncio.sleep(e.seconds + 2)
-                live_logs[user_id][phone]["status"] = "شغال يصيد (عدة أنماط) 🟢"
+                live_logs[user_id][phone]["status"] = "شغال يصيد (عشوائي على كل الأنماط) 🟢"
             except UsernamePurchaseAvailableError:
                 live_logs[user_id][phone]["history"].appendleft(f"💎 @{username} [{pattern}] (مزاد Fragment) [{now_str}]")
             except UsernameOccupiedError:
@@ -346,7 +345,7 @@ async def sniper_worker(user_id, phone, session_str):
                 live_logs[user_id][phone]["status"] = "إعادة اتصال بالسيرفر 🔄"
                 await asyncio.sleep(3)
                 await client.connect()
-                live_logs[user_id][phone]["status"] = "شغال يصيد (عدة أنماط) 🟢"
+                live_logs[user_id][phone]["status"] = "شغال يصيد (عشوائي على كل الأنماط) 🟢"
             except Exception:
                 await asyncio.sleep(1.5)
 
@@ -397,14 +396,14 @@ def get_main_menu(user_id):
         f"⏳ **صلاحية الاشتراك:** `{exp_text}`\n"
         f"🏆 **اليوزرات المصيدة:** `{u_data.get('sniped_count', 0)}`\n"
         f"📱 **الأرقام المضافة:** `{acc_count}` (يعمل منها الآن: `{running_count}`)\n"
-        f"🔣 **الأنماط ({len(patterns_list)}):** `{patterns_preview}`\n"
+        f"🔣 **الأنماط ({len(patterns_list)}) [عشوائي]:** `{patterns_preview}`\n"
         f"⚙️ **التثبيت التلقائي:** {auto_status}\n"
     )
 
     buttons = [
         [Button.inline("🚀 بدء الصيد", b"start_snipe_menu"), Button.inline("🛑 إيقاف الصيد", b"stop_snipe")],
         [Button.inline("📡 Live Check (فحص حي)", b"live_check")],
-        [Button.inline("🔣 إدارة الأنماط (متعدد)", b"set_pattern"), Button.inline("⚙️ التثبيت التلقائي", b"toggle_claim")],
+        [Button.inline("🔣 إضافة / إدارة الأنماط", b"set_pattern"), Button.inline("⚙️ التثبيت التلقائي", b"toggle_claim")],
         [Button.inline("➕ إضافة رقم", b"add_account"), Button.inline("📱 إدارة أرقامي", b"manage_accounts")]
     ]
 
@@ -414,24 +413,27 @@ def get_main_menu(user_id):
     return text, buttons
 
 
-def get_patterns_menu(user_id):
+def get_patterns_menu(user_id, session_added=None):
     uid = str(user_id)
     ensure_user(user_id)
     patterns_list = db["users"][uid].get("patterns") or [DEFAULT_PATTERN]
 
-    lines = [
-        "🔣 **إدارة أنماط الصيد المتعددة**\n",
-        "البوت يفحص بالدور على كل الأنماط الموجودة في القائمة أدناه:\n"
-    ]
+    lines = ["🔣 **إضافة أنماط الصيد (وضع الإضافة المتتالية)**\n"]
+    if session_added:
+        lines.append(f"✅ **تمت إضافة:** `{session_added}`\n")
+
+    lines.append("🎲 البوت يختار **عشوائياً** من كل الأنماط الموجودة في قائمتك أثناء الصيد:\n")
     for i, pat in enumerate(patterns_list, start=1):
         lines.append(f"{i}. `{pat}`")
 
     lines.append(
-        "\n➕ **لإضافة نمط جديد (أو عدة أنماط مفصولة بفاصلة `,` أو سطر جديد):** أرسل النمط الآن.\n"
-        "🔄 **لاستبدال كل الأنماط بقائمة جديدة:** ابدأ رسالتك بـ `استبدال:` متبوعاً بالأنماط."
+        "\n✍️ **أرسل النمط الأول الآن**، وبعدها ابعت التاني والتالت وأكتر براحتك رسالة ورا رسالة.\n"
+        "✅ أول ما تخلص، اكتب **`تم`** عشان يحفظ القائمة ويرجعك للقائمة الرئيسية."
     )
 
-    buttons = []
+    buttons = [
+        [Button.inline("✅ تم (حفظ وإنهاء)", b"finish_patterns")]
+    ]
     for i, pat in enumerate(patterns_list):
         short_label = pat if len(pat) <= 22 else pat[:20] + ".."
         buttons.append([Button.inline(f"🗑️ حذف: {short_label}", f"del_pat:{i}".encode())])
@@ -454,7 +456,7 @@ def get_live_check_view(user_id):
         for phone, info in logs.items():
             lines.append(f"📱 **الحساب:** `{phone}`")
             lines.append(f"▪️ **الحالة:** {info['status']}")
-            lines.append(f"▪️ **النمط الحالي:** `{info.get('active_pattern', '-')}`")
+            lines.append(f"▪️ **النمط العشوائي المختار:** `{info.get('active_pattern', '-')}`")
             lines.append(f"▪️ **يجرب الآن:** `{info['current']}` (محاولة رقم `{info['attempts']}`)")
             lines.append("▪️ **آخر المحاولات:**")
             if info["history"]:
@@ -522,47 +524,56 @@ async def message_handler(event):
 
     state = state_info.get("state")
 
-    if state == "awaiting_pattern":
+    if state == "collecting_patterns":
         raw_input = (event.text or "").strip()
-        replace_mode = False
-        if raw_input.lower().startswith(("استبدال:", "replace:")):
-            replace_mode = True
-            raw_input = raw_input.split(":", 1)[1].strip()
+        done_keywords = {"تم", "خلاص", "انتهيت", "done", "finish"}
+
+        if raw_input.lower() in done_keywords:
+            ensure_user(user_id)
+            uid = str(user_id)
+            patterns_list = db["users"][uid].get("patterns") or [DEFAULT_PATTERN]
+            db["users"][uid]["patterns"] = patterns_list
+            db["users"][uid]["pattern"] = patterns_list[0]
+            save_data(db)
+            user_states.pop(user_id, None)
+
+            samples = [
+                f"`{pat}` ⬅️ @{generate_from_pattern(pat)}"
+                for pat in patterns_list[:5]
+            ]
+            await event.respond(
+                f"✅ **تم حفظ قائمة الأنماط ({len(patterns_list)} نمط) وسيجرب البوت عليها عشوائياً!**\n\n"
+                f"🎲 **أمثلة عشوائية من أنماطك:**\n" + "\n".join(samples),
+                buttons=[[Button.inline("🔙 القائمة الرئيسية", b"main_menu")]]
+            )
+            return
 
         new_items = parse_patterns_input(raw_input)
         if not new_items:
-            await event.respond("❌ لم أتمكن من قراءة نمط صحيح. أرسل نمطاً أو أكثر مفصولاً بفاصلة `,` أو سطر جديد:")
+            await event.respond(
+                "❌ لم أتعرف على نمط صحيح. ابعت النمط الآن أو ابعت **`تم`** للإنهاء:",
+                buttons=[[Button.inline("✅ تم (حفظ وإنهاء)", b"finish_patterns")]]
+            )
             return
 
         ensure_user(user_id)
         uid = str(user_id)
-        current_list = list(db["users"][uid].get("patterns") or [])
-
-        if replace_mode:
-            updated_list = new_items
-        else:
-            updated_list = current_list
-            for item in new_items:
-                if item not in updated_list:
-                    updated_list.append(item)
+        updated_list = list(db["users"][uid].get("patterns") or [])
+        added_now = []
+        for item in new_items:
+            if item not in updated_list:
+                updated_list.append(item)
+                added_now.append(item)
 
         db["users"][uid]["patterns"] = updated_list
         db["users"][uid]["pattern"] = updated_list[0]
         save_data(db)
-        user_states.pop(user_id, None)
 
-        samples = [
-            f"`{pat}` ⬅️ @{generate_from_pattern(pat)}"
-            for pat in updated_list[:5]
-        ]
-
+        added_label = " ، ".join(added_now) if added_now else " ، ".join(new_items)
+        text, buttons = get_patterns_menu(user_id, session_added=added_label)
         await event.respond(
-            f"✅ **تم تحديث قائمة الأنماط ({len(updated_list)} نمط):**\n"
-            f"`{' ، '.join(updated_list)}`\n\n"
-            f"🎲 **أمثلة حية لما سيولده البوت من الأنماط:**\n" + "\n".join(samples),
-            buttons=[
-                [Button.inline("🔣 إدارة الأنماط", b"set_pattern"), Button.inline("🔙 القائمة الرئيسية", b"main_menu")]
-            ]
+            f"{text}\n\n➕ **ابعت النمط التالي الآن، أو اكتب `تم` للانتهاء.**",
+            buttons=buttons
         )
 
     elif state == "awaiting_phone":
@@ -715,8 +726,15 @@ async def callback_handler(event):
         await event.edit(text, buttons=buttons)
 
     elif data == "set_pattern":
-        user_states[user_id] = {"state": "awaiting_pattern"}
+        user_states[user_id] = {"state": "collecting_patterns"}
         text, buttons = get_patterns_menu(user_id)
+        await event.edit(text, buttons=buttons)
+
+    elif data == "finish_patterns":
+        user_states.pop(user_id, None)
+        save_data(db)
+        await event.answer("✅ تم حفظ الأنماط!", alert=True)
+        text, buttons = get_main_menu(user_id)
         await event.edit(text, buttons=buttons)
 
     elif data.startswith("del_pat:"):
@@ -738,7 +756,7 @@ async def callback_handler(event):
             save_data(db)
             await event.answer(f"تم حذف النمط: {removed}", alert=True)
 
-        user_states[user_id] = {"state": "awaiting_pattern"}
+        user_states[user_id] = {"state": "collecting_patterns"}
         text, buttons = get_patterns_menu(user_id)
         await event.edit(text, buttons=buttons)
 
@@ -747,7 +765,7 @@ async def callback_handler(event):
         db["users"][uid]["pattern"] = DEFAULT_PATTERN
         save_data(db)
         await event.answer("تمت إعادة الضبط إلى نمط واحد افتراضي.", alert=True)
-        user_states[user_id] = {"state": "awaiting_pattern"}
+        user_states[user_id] = {"state": "collecting_patterns"}
         text, buttons = get_patterns_menu(user_id)
         await event.edit(text, buttons=buttons)
 
@@ -796,7 +814,7 @@ async def callback_handler(event):
         pats_str = " | ".join(db["users"][uid].get("patterns") or [DEFAULT_PATTERN])
         await event.edit(
             f"🚀 **اختر الحساب الذي تريد بدء الصيد عليه:**\n"
-            f"الأنماط المحددة حالياً: `{pats_str}`",
+            f"الأنماط المحددة (فحص عشوائي): `{pats_str}`",
             buttons=buttons
         )
 
