@@ -8,7 +8,6 @@ import asyncio
 from datetime import datetime
 from collections import deque
 from urllib import request as url_request
-from urllib.error import URLError, HTTPError
 
 from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
@@ -21,9 +20,12 @@ from telethon.errors import (
     PhoneCodeInvalidError,
     PhoneCodeExpiredError,
     PasswordHashInvalidError,
+    PhoneNumberBannedError,
+    PhoneNumberFloodError,
     RPCError
 )
 from telethon.tl.functions.account import CheckUsernameRequest, UpdateUsernameRequest
+from telethon.tl.functions.auth import ResendCodeRequest
 from telethon.tl.functions.users import GetUsersRequest
 from telethon.tl.types import InputUserSelf
 
@@ -31,8 +33,8 @@ from telethon.tl.types import InputUserSelf
 OWNER_ID = 8084315215
 BOT_TOKEN = "9282702185:AAGZu0RBpf8Qe_-i_NjorzgkP53Z4Xco8sA"
 
-API_ID = int(os.getenv("API_ID", "2040"))
-API_HASH = os.getenv("API_HASH", "b18441a1ff607e10a989891a5462e627")
+DEFAULT_API_ID = int(os.getenv("API_ID", "2040"))
+DEFAULT_API_HASH = os.getenv("API_HASH", "b18441a1ff607e10a989891a5462e627")
 
 DATA_FILE = "data.json"
 BACKUP_FILE = "cloud_backup.json"
@@ -40,11 +42,11 @@ CLOUD_BACKUP_URL = os.getenv("CLOUD_BACKUP_URL", "").strip()
 CLOUD_BACKUP_TOKEN = os.getenv("CLOUD_BACKUP_TOKEN", "").strip()
 
 DEFAULT_PATTERN = "حرف1_رقم1_حرف1"
-DEFAULT_DELAY_MODE = "random"  # "random" أو "fixed"
+DEFAULT_DELAY_MODE = "random"
 DEFAULT_FIXED_DELAY = 3.0
 
 
-# ================= دوال مساعدة للأنماط والفاصل الزمني =================
+# ================= دوال مساعدة للأنماط والفاصل والهدنة =================
 def parse_patterns_input(raw_text):
     if not raw_text:
         return []
@@ -55,6 +57,24 @@ def parse_patterns_input(raw_text):
         if item and item not in result:
             result.append(item)
     return result
+
+
+def resolve_account_api(acc_info):
+    if isinstance(acc_info, dict):
+        raw_id = acc_info.get("api_id")
+        raw_hash = str(acc_info.get("api_hash") or "").strip()
+        if raw_id and raw_hash:
+            try:
+                return int(raw_id), raw_hash
+            except (ValueError, TypeError):
+                pass
+    return DEFAULT_API_ID, DEFAULT_API_HASH
+
+
+def has_custom_api(acc_info):
+    if not isinstance(acc_info, dict):
+        return False
+    return bool(acc_info.get("api_id") and str(acc_info.get("api_hash") or "").strip())
 
 
 def normalize_user_record(user_obj, user_id):
@@ -82,14 +102,37 @@ def normalize_user_record(user_obj, user_id):
     except (ValueError, TypeError):
         fixed_delay = DEFAULT_FIXED_DELAY
 
+    cooldown_enabled = bool(user_obj.get("cooldown_enabled", False))
+    try:
+        cooldown_attempts = int(user_obj.get("cooldown_attempts", 20))
+        if cooldown_attempts < 1:
+            cooldown_attempts = 20
+    except (ValueError, TypeError):
+        cooldown_attempts = 20
+
+    try:
+        cooldown_minutes = float(user_obj.get("cooldown_minutes", 5.0))
+        if cooldown_minutes <= 0:
+            cooldown_minutes = 5.0
+    except (ValueError, TypeError):
+        cooldown_minutes = 5.0
+
     raw_accounts = user_obj.get("accounts")
     clean_accounts = {}
     if isinstance(raw_accounts, dict):
         for ph, acc_info in raw_accounts.items():
-            if isinstance(acc_info, dict) and acc_info.get("session"):
-                clean_accounts[str(ph).strip()] = {"session": str(acc_info["session"])}
+            phone_key = str(ph).strip()
+            if isinstance(acc_info, dict):
+                entry = {"session": str(acc_info.get("session") or "").strip()}
+                if acc_info.get("api_id") and str(acc_info.get("api_hash") or "").strip():
+                    try:
+                        entry["api_id"] = int(acc_info["api_id"])
+                        entry["api_hash"] = str(acc_info["api_hash"]).strip()
+                    except (ValueError, TypeError):
+                        pass
+                clean_accounts[phone_key] = entry
             elif isinstance(acc_info, str) and acc_info.strip():
-                clean_accounts[str(ph).strip()] = {"session": acc_info.strip()}
+                clean_accounts[phone_key] = {"session": acc_info.strip()}
 
     return {
         "expires_at": 9999999999 if int(user_id) == OWNER_ID else user_obj.get("expires_at", 0),
@@ -99,6 +142,9 @@ def normalize_user_record(user_obj, user_id):
         "auto_claim": bool(user_obj.get("auto_claim", True)),
         "delay_mode": delay_mode,
         "fixed_delay": fixed_delay,
+        "cooldown_enabled": cooldown_enabled,
+        "cooldown_attempts": cooldown_attempts,
+        "cooldown_minutes": cooldown_minutes,
         "accounts": clean_accounts
     }
 
@@ -129,7 +175,7 @@ def _fetch_remote_cloud_sync():
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict) and "users" in parsed:
                     return _normalize_full_db(parsed)
-    except (URLError, HTTPError, TimeoutError, ValueError, Exception):
+    except Exception:
         return None
     return None
 
@@ -138,9 +184,7 @@ def _push_remote_cloud_sync(payload_str):
     if not CLOUD_BACKUP_URL:
         return
     try:
-        headers = {
-            "Content-Type": "application/json; charset=utf-8"
-        }
+        headers = {"Content-Type": "application/json; charset=utf-8"}
         if CLOUD_BACKUP_TOKEN:
             headers["Authorization"] = f"Bearer {CLOUD_BACKUP_TOKEN}"
         data_bytes = payload_str.encode("utf-8")
@@ -253,7 +297,15 @@ def format_delay_label(u_data):
     if u_data.get("delay_mode") == "fixed":
         sec = u_data.get("fixed_delay", DEFAULT_FIXED_DELAY)
         return f"ثابت ({sec:g} ث) ⏱️"
-    return "عشوائي (2.5 - 4 ث، افتراضي) 🎲"
+    return "عشوائي (2.5 - 4 ث) 🎲"
+
+
+def format_cooldown_label(u_data):
+    if u_data.get("cooldown_enabled", False):
+        atts = u_data.get("cooldown_attempts", 20)
+        mins = u_data.get("cooldown_minutes", 5.0)
+        return f"مفعلة ✅ (كل {atts} محاولة يريح {mins:g} د)"
+    return "معطلة ❌"
 
 
 # ================= متغيرات التشغيل بالذاكرة =================
@@ -262,14 +314,10 @@ active_tasks = {}
 live_logs = {}
 found_cache = set()
 
-bot = TelegramClient("bot_session", API_ID, API_HASH)
+bot = TelegramClient("bot_session", DEFAULT_API_ID, DEFAULT_API_HASH)
 
 
 # ================= مولد اليوزرات الذكي =================
-# يدعم:
-# - حرف1، حرف2، حرف3 (و حرف / l): تكرار نفس الاسم ينتج نفس الحرف، وكل رقم مجموعة مختلف يعطي حرفاً مختلفاً
-# - رقم1، رقم2، رقم3 (و رقم / d): تكرار نفس الاسم ينتج نفس الرقم، وكل رقم مجموعة مختلف يعطي رقماً مختلفاً
-# - أي حرف أو رقم ثابت يكتبه المستخدم (مثل s أو 7 أو k9) يُترك كما هو دون تغيير
 def _tokenize_pattern_part(part_str):
     tokens = []
     i = 0
@@ -311,7 +359,6 @@ def _tokenize_pattern_part(part_str):
             j = i
             literal_buf = ""
             while j < n and part_str[j].isascii() and part_str[j].isalnum():
-                # إذا جاءت كلمة عربية مثل حرف1 أو رقم1 متصلة بدون مسافة نوقف الحرف الثابت عندها
                 rest = part_str[j:]
                 if any(rest.startswith(kw) for kw in ("حرف", "رقم", "عشوائي", "مكرر", "نفسه")):
                     break
@@ -445,8 +492,8 @@ async def _safe_send(chat_id, text, buttons=None):
         pass
 
 
-# ================= محرك الصيد العشوائي عبر كل الأنماط =================
-async def sniper_worker(user_id, phone, session_str):
+# ================= محرك الصيد العشوائي + الهدنة + API خاص بكل حساب =================
+async def sniper_worker(user_id, phone, acc_info):
     uid = str(user_id)
     ensure_user(user_id)
 
@@ -461,14 +508,18 @@ async def sniper_worker(user_id, phone, session_str):
         "history": deque(maxlen=6)
     }
 
-    client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+    session_str = acc_info.get("session", "") if isinstance(acc_info, dict) else str(acc_info)
+    acc_api_id, acc_api_hash = resolve_account_api(acc_info)
+
+    client = TelegramClient(StringSession(session_str), acc_api_id, acc_api_hash)
     checked_session_cache = deque(maxlen=500)
+    batch_counter = 0
 
     try:
         await client.connect()
         if not await client.is_user_authorized():
             live_logs[user_id][phone]["status"] = "الجلسة منتهية ❌"
-            await _safe_send(user_id, f"⚠️ الحساب `{phone}` خرج من الجلسة، يرجى حذفه وإضافته من جديد.")
+            await _safe_send(user_id, f"⚠️ الحساب `{phone}` خرج من الجلسة، يرجى إضافته من جديد.")
             return
 
         existing_username = await get_current_account_username(client)
@@ -488,6 +539,18 @@ async def sniper_worker(user_id, phone, session_str):
 
             ensure_user(user_id)
             u_cfg = db["users"][uid]
+
+            if u_cfg.get("cooldown_enabled", False):
+                max_batch = u_cfg.get("cooldown_attempts", 20)
+                rest_mins = u_cfg.get("cooldown_minutes", 5.0)
+                if batch_counter >= max_batch:
+                    batch_counter = 0
+                    now_str = datetime.now().strftime("%H:%M:%S")
+                    live_logs[user_id][phone]["status"] = f"💤 في هدنة ({rest_mins:g} دقيقة)..."
+                    live_logs[user_id][phone]["history"].appendleft(f"💤 دخل هدنة {rest_mins:g}د بعد {max_batch} محاولة [{now_str}]")
+                    await asyncio.sleep(rest_mins * 60)
+                    live_logs[user_id][phone]["status"] = "شغال يصيد (عشوائي على كل الأنماط) 🟢"
+
             user_patterns = u_cfg.get("patterns") or [DEFAULT_PATTERN]
             pattern = random.choice(user_patterns)
             auto_claim = u_cfg.get("auto_claim", True)
@@ -505,6 +568,7 @@ async def sniper_worker(user_id, phone, session_str):
             live_logs[user_id][phone]["current"] = f"@{username}"
             live_logs[user_id][phone]["active_pattern"] = pattern
             live_logs[user_id][phone]["attempts"] += 1
+            batch_counter += 1
             now_str = datetime.now().strftime("%H:%M:%S")
 
             try:
@@ -622,32 +686,101 @@ def stop_user_tasks(user_id, specific_phone=None):
     return stopped
 
 
-# ================= لوحة تسجيل الأرقام والكود =================
-def build_login_pad_view(phone, entered_digits):
+# ================= لوحة تسجيل الأرقام والكود و API الحساب =================
+def _describe_code_delivery(sent_code_obj):
+    delivery_type = type(getattr(sent_code_obj, "type", None)).__name__
+    if "App" in delivery_type:
+        return "داخل **تطبيق تليجرام نفسه** (محادثة Telegram الرسمية) وليس SMS"
+    if "Sms" in delivery_type:
+        return "رسالة نصية **SMS** على شريحة الهاتف"
+    if "Call" in delivery_type:
+        return "**مكالمة صوتية** على الهاتف"
+    return "تطبيق تليجرام أو رسالة SMS"
+
+
+def build_login_pad_view(phone, entered_digits, delivery_hint="", api_id=None):
     shown_code = " ".join(entered_digits) if entered_digits else "—"
+    hint_block = f"📍 **مكان وصول الكود:** {delivery_hint}\n" if delivery_hint else ""
+    api_block = f"🔑 **API ID المستخدم:** `{api_id}`\n" if api_id else ""
     text = (
-        f"📲 **لوحة تسجيل الدخول للحساب:** `{phone}`\n\n"
+        f"📲 **لوحة تسجيل الدخول للحساب:** `{phone}`\n"
+        f"{api_block}"
+        f"{hint_block}\n"
         f"🔢 **الكود المدخل حالياً:** `{shown_code}`\n\n"
-        "يمكنك إدخال الكود عبر **الأزرار بالأسفل** أو **كتابة الكود مباشرة في رسالة** (سواء متصل أو بمسافات)، ثم الضغط على **✅ تأكيد الكود**:"
+        "أدخل الكود عبر **الأزرار بالأسفل** أو **اكتبه في رسالة** ثم اضغط **✅ تأكيد الكود**:"
     )
     buttons = [
         [Button.inline("1", b"otp_d:1"), Button.inline("2", b"otp_d:2"), Button.inline("3", b"otp_d:3")],
         [Button.inline("4", b"otp_d:4"), Button.inline("5", b"otp_d:5"), Button.inline("6", b"otp_d:6")],
         [Button.inline("7", b"otp_d:7"), Button.inline("8", b"otp_d:8"), Button.inline("9", b"otp_d:9")],
-        [Button.inline("⌫ مسح آخر رقم", b"otp_back"), Button.inline("0", b"otp_d:0"), Button.inline("🧹 مسح الكل", b"otp_clear")],
+        [Button.inline("⌫ مسح", b"otp_back"), Button.inline("0", b"otp_d:0"), Button.inline("🧹 تصفير", b"otp_clear")],
         [Button.inline("✅ تأكيد الكود", b"otp_submit")],
+        [Button.inline("🔄 إعادة إرسال الكود (SMS)", b"otp_resend")],
         [Button.inline("❌ إلغاء التسجيل", b"cancel_action")]
     ]
     return text, buttons
 
 
-async def _complete_account_login(event, user_id, phone, client):
+async def _send_login_code_for_state(msg_or_event, user_id, state_info):
+    phone = state_info["phone"]
+    acc_api_id = state_info.get("api_id", DEFAULT_API_ID)
+    acc_api_hash = state_info.get("api_hash", DEFAULT_API_HASH)
+    client = TelegramClient(StringSession(), acc_api_id, acc_api_hash)
+
+    try:
+        await client.connect()
+        sent = await client.send_code_request(phone)
+        delivery_hint = _describe_code_delivery(sent)
+        state_info["state"] = "awaiting_code"
+        state_info["client"] = client
+        state_info["phone_code_hash"] = sent.phone_code_hash
+        state_info["delivery_hint"] = delivery_hint
+        state_info["otp_digits"] = []
+        user_states[user_id] = state_info
+
+        pad_text, pad_btns = build_login_pad_view(phone, [], delivery_hint, api_id=acc_api_id)
+        if hasattr(msg_or_event, "edit"):
+            await msg_or_event.edit(f"📩 **تم طلب الكود للحساب `{phone}` بنجاح!**\n\n{pad_text}", buttons=pad_btns)
+        else:
+            await msg_or_event.respond(f"📩 **تم طلب الكود للحساب `{phone}` بنجاح!**\n\n{pad_text}", buttons=pad_btns)
+    except PhoneNumberBannedError:
+        await _safe_disconnect(client)
+        user_states.pop(user_id, None)
+        await msg_or_event.respond("❌ **هذا الرقم محظور من تليجرام!**", buttons=[[Button.inline("🔙 رجوع", b"main_menu")]])
+    except PhoneNumberFloodError:
+        await _safe_disconnect(client)
+        user_states.pop(user_id, None)
+        await msg_or_event.respond("⏳ **تم طلب الكود لهذا الرقم مرات كثيرة مؤخراً.** انتظر بضع ساعات ثم حاول مجدداً.", buttons=[[Button.inline("🔙 رجوع", b"main_menu")]])
+    except FloodWaitError as e:
+        await _safe_disconnect(client)
+        user_states.pop(user_id, None)
+        await msg_or_event.respond(f"⏳ **حظر مؤقت من تليجرام على طلبات الدخول:** انتظر `{e.seconds}` ثانية.", buttons=[[Button.inline("🔙 رجوع", b"main_menu")]])
+    except Exception as e:
+        await _safe_disconnect(client)
+        user_states.pop(user_id, None)
+        await msg_or_event.respond(
+            f"❌ **حدث خطأ أثناء إرسال الكود:**\n`{e}`",
+            buttons=[[Button.inline("🔙 رجوع", b"main_menu")]]
+        )
+
+
+async def _complete_account_login(event, user_id, phone, client, state_info=None):
     session_str = client.session.save()
     await _safe_disconnect(client)
     user_states.pop(user_id, None)
 
     ensure_user(user_id)
-    db["users"][str(user_id)]["accounts"][phone] = {"session": session_str}
+    uid = str(user_id)
+    existing_acc = db["users"][uid]["accounts"].get(phone, {})
+    entry = {"session": session_str}
+
+    custom_id = (state_info or {}).get("api_id") or existing_acc.get("api_id")
+    custom_hash = (state_info or {}).get("api_hash") or existing_acc.get("api_hash")
+    if custom_id and custom_hash:
+        entry["api_id"] = int(custom_id)
+        entry["api_hash"] = str(custom_hash).strip()
+
+    db["users"][uid]["accounts"][phone] = entry
     save_data(db)
 
     await event.respond(
@@ -665,15 +798,18 @@ async def _process_otp_submission(event, user_id, state_info, raw_code):
     client = state_info.get("client")
     phone = state_info.get("phone")
     phone_code_hash = state_info.get("phone_code_hash")
+    delivery_hint = state_info.get("delivery_hint", "")
+    acc_api_id = state_info.get("api_id", DEFAULT_API_ID)
+    acc_api_hash = state_info.get("api_hash", DEFAULT_API_HASH)
 
     try:
         if not client or not client.is_connected():
-            client = TelegramClient(StringSession(), API_ID, API_HASH)
+            client = TelegramClient(StringSession(), acc_api_id, acc_api_hash)
             await client.connect()
             state_info["client"] = client
 
         await client.sign_in(phone=phone, code=cleaned_code, phone_code_hash=phone_code_hash)
-        await _complete_account_login(event, user_id, phone, client)
+        await _complete_account_login(event, user_id, phone, client, state_info=state_info)
     except SessionPasswordNeededError:
         state_info["state"] = "awaiting_2fa"
         state_info["otp_digits"] = []
@@ -685,7 +821,7 @@ async def _process_otp_submission(event, user_id, state_info, raw_code):
     except (PhoneCodeInvalidError, PhoneCodeExpiredError):
         state_info["otp_digits"] = []
         user_states[user_id] = state_info
-        txt, btns = build_login_pad_view(phone, [])
+        txt, btns = build_login_pad_view(phone, [], delivery_hint, api_id=acc_api_id)
         await event.respond(f"❌ **الكود غير صحيح أو انتهت صلاحيته.**\n\n{txt}", buttons=btns)
     except Exception as e:
         await _safe_disconnect(client)
@@ -702,10 +838,12 @@ def get_main_menu(user_id):
     ensure_user(user_id)
     u_data = db["users"][uid]
 
-    auto_status = "مفعل ✅ (يثبت في الحساب)" if u_data.get("auto_claim", True) else "معطل ❌ (يرسل رسالة فقط)"
+    auto_status = "مفعل ✅" if u_data.get("auto_claim", True) else "معطل ❌ (إشعار فقط)"
     patterns_list = u_data.get("patterns") or [DEFAULT_PATTERN]
     patterns_preview = " | ".join(patterns_list[:3]) + (" ..." if len(patterns_list) > 3 else "")
-    acc_count = len(u_data.get("accounts", {}))
+    accounts_dict = u_data.get("accounts", {})
+    acc_count = len(accounts_dict)
+    custom_api_count = sum(1 for v in accounts_dict.values() if has_custom_api(v))
     running_count = len([t for t in active_tasks.get(user_id, {}).values() if not t.done()])
 
     if user_id == OWNER_ID:
@@ -714,31 +852,79 @@ def get_main_menu(user_id):
         rem_hours = max(0, (u_data.get("expires_at", 0) - time.time()) / 3600)
         exp_text = f"{rem_hours:.1f} ساعة"
 
-    cloud_status = "سحابي محلي + رابط خارجي ☁️" if CLOUD_BACKUP_URL else "سحابي محلي (`data.json` + `cloud_backup.json`) ☁️"
-
     text = (
         f"🎯 **لوحة تحكم صائد اليوزرات الذكي**\n\n"
         f"👤 **معرفك:** `{user_id}`\n"
         f"⏳ **صلاحية الاشتراك:** `{exp_text}`\n"
         f"🏆 **اليوزرات المصيدة:** `{u_data.get('sniped_count', 0)}`\n"
-        f"📱 **الأرقام المضافة:** `{acc_count}` (يعمل منها الآن: `{running_count}`)\n"
+        f"📱 **الأرقام المضافة:** `{acc_count}` (يعمل: `{running_count}`)\n"
+        f"🔑 **أرقام بـ API خاص:** `{custom_api_count}/{acc_count}`\n"
         f"🔣 **الأنماط ({len(patterns_list)}) [عشوائي]:** `{patterns_preview}`\n"
         f"⏱️ **الفاصل بين التجارب:** {format_delay_label(u_data)}\n"
+        f"💤 **نظام الهدنة:** {format_cooldown_label(u_data)}\n"
         f"⚙️ **التثبيت التلقائي:** {auto_status}\n"
-        f"💾 **الحفظ:** {cloud_status}\n"
     )
 
     buttons = [
         [Button.inline("🚀 بدء الصيد", b"start_snipe_menu"), Button.inline("🛑 إيقاف الصيد", b"stop_snipe")],
         [Button.inline("📡 Live Check (فحص حي)", b"live_check")],
-        [Button.inline("🔣 إضافة / إدارة الأنماط", b"set_pattern"), Button.inline("⏱️ الفاصل الزمني", b"delay_menu")],
-        [Button.inline("⚙️ التثبيت التلقائي", b"toggle_claim"), Button.inline("📲 لوحة تسجيل رقم", b"add_account")],
+        [Button.inline("🔣 الأنماط (متعدد)", b"set_pattern"), Button.inline("⏱️ الفاصل الزمني", b"delay_menu")],
+        [Button.inline("💤 الهدنة (الاستراحة)", b"cooldown_menu"), Button.inline("⚙️ التثبيت التلقائي", b"toggle_claim")],
+        [Button.inline("📲 تسجيل رقم جديد", b"add_account"), Button.inline("🔑 API الحساب", b"account_api_menu")],
         [Button.inline("📱 إدارة أرقامي", b"manage_accounts")]
     ]
 
     if user_id == OWNER_ID:
         buttons.append([Button.inline("👑 لوحة تحكم الأونر (المفاتيح والمستخدمين)", b"owner_panel")])
 
+    return text, buttons
+
+
+def get_account_api_menu(user_id):
+    uid = str(user_id)
+    ensure_user(user_id)
+    accounts = db["users"][uid].get("accounts", {})
+
+    lines = [
+        "🔑 **ضبط `api_id` و `api_hash` خاص بكل حساب**\n",
+        "اختر حساباً لتعيين أو تحديث `api_id` و `api_hash` الخاص به، أو اضغط **إضافة رقم بـ API خاص** لتسجيل حساب جديد مباشرة ببياناته:\n"
+    ]
+    buttons = [[Button.inline("➕ تسجيل رقم جديد بـ API خاص", b"add_account_custom_api")]]
+
+    for ph, info in accounts.items():
+        badge = "🔑 API خاص" if has_custom_api(info) else "⚙️ افتراضي"
+        lines.append(f"• `{ph}` — `{badge}`")
+        buttons.append([Button.inline(f"🔑 ضبط API: {ph} ({badge})", f"set_acc_api:{ph}".encode())])
+
+    buttons.append([Button.inline("🔙 رجوع للقائمة الرئيسية", b"main_menu")])
+    return "\n".join(lines), buttons
+
+
+def get_cooldown_menu(user_id):
+    uid = str(user_id)
+    ensure_user(user_id)
+    u_data = db["users"][uid]
+
+    enabled = u_data.get("cooldown_enabled", False)
+    atts = u_data.get("cooldown_attempts", 20)
+    mins = u_data.get("cooldown_minutes", 5.0)
+
+    toggle_btn_text = "🔴 إيقاف الهدنة" if enabled else "🟢 تفعيل الهدنة"
+
+    text = (
+        "💤 **إعدادات الهدنة (الاستراحة الدورية للحساب)**\n\n"
+        f"▪️ **الحالة:** {format_cooldown_label(u_data)}\n"
+        f"▪️ **عدد المحاولات قبل الراحة:** `{atts}` محاولة\n"
+        f"▪️ **مدة الراحة:** `{mins:g}` دقيقة\n\n"
+        "💡 *فائدة الهدنة:* تريح الحساب تلقائياً بعد كل عدد محدد من المحاولات لتجنب الحظر المؤقت `FloodWait`."
+    )
+
+    buttons = [
+        [Button.inline(toggle_btn_text, b"toggle_cooldown")],
+        [Button.inline(f"🔢 تغيير عدد المحاولات ({atts})", b"set_cd_attempts")],
+        [Button.inline(f"⏳ تغيير وقت الراحة بالدقائق ({mins:g} د)", b"set_cd_minutes")],
+        [Button.inline("🔙 رجوع للقائمة الرئيسية", b"main_menu")]
+    ]
     return text, buttons
 
 
@@ -750,8 +936,8 @@ def get_delay_menu(user_id):
     text = (
         "⏱️ **إعداد الفاصل الزمني بين كل تجربة وأخرى**\n\n"
         f"▪️ **الوضع الحالي:** {format_delay_label(u_data)}\n\n"
-        "• **تخليه زي ما هو (عشوائي افتراضي):** ينتظر بين `2.5` و `4` ثواني عشوائياً بعد كل تجربة.\n"
-        "• **تحديد وقت ثابت بالثواني:** أرسل رقماً بالثواني (مثلاً `2` أو `5` أو `10`) أو اختر زر سريع بالأسفل."
+        "• **عشوائي افتراضي:** ينتظر بين `2.5` و `4` ثواني عشوائياً بعد كل تجربة.\n"
+        "• **ثابت بالثواني:** أرسل رقماً بالثواني (مثلاً `2` أو `5` أو `10`) أو اختر زر سريع بالأسفل."
     )
 
     buttons = [
@@ -781,11 +967,7 @@ def get_patterns_menu(user_id, session_added=None):
         lines.append(f"{i}. `{pat}`")
 
     lines.append(
-        "\n🧩 **قواعد الأنماط:**\n"
-        "• `حرف1`، `حرف2`، `حرف3`: تكرار نفس الاسم ينتج نفس الحرف، وكل رقم مجموعة مختلف يعطي حرفاً مختلفاً.\n"
-        "• `رقم1`، `رقم2`، `رقم3`: تكرار نفس الاسم ينتج نفس الرقم، وكل رقم مجموعة مختلف يعطي رقماً مختلفاً.\n"
-        "• أي حرف أو رقم ثابت تكتبه (مثل `s` أو `9` أو `vip`) يسيبه البوت كما هو.\n\n"
-        "✍️ **أرسل النمط الأول الآن**، وبعدها ابعت التاني والتالت وأكتر براحتك، ولما تخلص اكتب **`تم`**."
+        "\n✍️ **أرسل النمط الأول الآن**، وبعدها ابعت التاني والتالت وأكتر براحتك، ولما تخلص اكتب **`تم`**."
     )
 
     buttons = [
@@ -883,7 +1065,97 @@ async def message_handler(event):
 
     state = state_info.get("state")
 
-    if state == "awaiting_delay_seconds":
+    if state == "awaiting_acc_api_id":
+        raw_id = re.sub(r"\D", "", (event.text or "").strip())
+        if not raw_id:
+            await event.respond("❌ أرسل رقم `api_id` صحيح (أرقام فقط):")
+            return
+        state_info["temp_api_id"] = int(raw_id)
+        state_info["state"] = "awaiting_acc_api_hash"
+        user_states[user_id] = state_info
+        await event.respond(
+            f"✅ تم حفظ `api_id`: `{raw_id}`\n\n"
+            "الآن أرسل **`api_hash`** الخاص بهذا الحساب:",
+            buttons=[[Button.inline("❌ إلغاء", b"cancel_action")]]
+        )
+
+    elif state == "awaiting_acc_api_hash":
+        raw_hash = (event.text or "").strip()
+        if len(raw_hash) < 10:
+            await event.respond("❌ `api_hash` يبدو غير صحيح، أرسله كاملاً كما يظهر في my.telegram.org:")
+            return
+
+        acc_api_id = state_info.get("temp_api_id")
+        acc_api_hash = raw_hash
+        target_phone = state_info.get("target_phone")
+        login_after_api = bool(state_info.get("login_after_api", False))
+
+        ensure_user(user_id)
+        uid = str(user_id)
+
+        if target_phone:
+            acc_entry = db["users"][uid]["accounts"].get(target_phone, {"session": ""})
+            if not isinstance(acc_entry, dict):
+                acc_entry = {"session": str(acc_entry)}
+            acc_entry["api_id"] = acc_api_id
+            acc_entry["api_hash"] = acc_api_hash
+            db["users"][uid]["accounts"][target_phone] = acc_entry
+            save_data(db)
+            user_states.pop(user_id, None)
+
+            await event.respond(
+                f"✅ **تم حفظ `api_id` و `api_hash` الخاصين بالحساب `{target_phone}` بنجاح!**",
+                buttons=[[Button.inline("🔙 القائمة الرئيسية", b"main_menu")]]
+            )
+        elif login_after_api:
+            user_states[user_id] = {
+                "state": "awaiting_phone",
+                "api_id": acc_api_id,
+                "api_hash": acc_api_hash
+            }
+            await event.respond(
+                f"✅ **تم تجهيز API الخاص (`{acc_api_id}`).**\n\n"
+                "أرسل الآن **رقم الهاتف** مع رمز الدولة (مثال: `+201012345678`):",
+                buttons=[[Button.inline("❌ إلغاء", b"cancel_action")]]
+            )
+
+    elif state == "awaiting_cd_attempts":
+        try:
+            atts = int((event.text or "").strip())
+            if atts < 1 or atts > 10000:
+                await event.respond("❌ أدخل رقماً صحيحاً بين `1` و `10000`:")
+                return
+            ensure_user(user_id)
+            uid = str(user_id)
+            db["users"][uid]["cooldown_attempts"] = atts
+            db["users"][uid]["cooldown_enabled"] = True
+            save_data(db)
+            user_states.pop(user_id, None)
+
+            text, buttons = get_cooldown_menu(user_id)
+            await event.respond(f"✅ **تم ضبط عدد المحاولات على `{atts}` وتفعيل الهدنة!**\n\n{text}", buttons=buttons)
+        except ValueError:
+            await event.respond("❌ يرجى إرسال رقم صحيح لعدد المحاولات (مثال: `20` أو `50`):")
+
+    elif state == "awaiting_cd_minutes":
+        try:
+            mins = float((event.text or "").strip().replace("،", "."))
+            if mins <= 0 or mins > 1440:
+                await event.respond("❌ أدخل رقماً بين `0.5` و `1440` دقيقة:")
+                return
+            ensure_user(user_id)
+            uid = str(user_id)
+            db["users"][uid]["cooldown_minutes"] = mins
+            db["users"][uid]["cooldown_enabled"] = True
+            save_data(db)
+            user_states.pop(user_id, None)
+
+            text, buttons = get_cooldown_menu(user_id)
+            await event.respond(f"✅ **تم ضبط وقت الراحة على `{mins:g}` دقيقة وتفعيل الهدنة!**\n\n{text}", buttons=buttons)
+        except ValueError:
+            await event.respond("❌ يرجى إرسال رقم صحيح أو عشري لعدد الدقائق (مثال: `5` أو `10`):")
+
+    elif state == "awaiting_delay_seconds":
         raw_sec = (event.text or "").strip().replace("،", ".")
         try:
             sec = float(raw_sec)
@@ -966,28 +1238,9 @@ async def message_handler(event):
             await event.respond("❌ رقم الهاتف غير صحيح. أرسله مع رمز الدولة مثل: `+201012345678`")
             return
 
-        msg = await event.respond("⏳ جاري إرسال كود التحقق إلى حسابك في تليجرام...")
-        client = TelegramClient(StringSession(), API_ID, API_HASH)
-        try:
-            await client.connect()
-            sent = await client.send_code_request(phone)
-            new_state = {
-                "state": "awaiting_code",
-                "phone": phone,
-                "client": client,
-                "phone_code_hash": sent.phone_code_hash,
-                "otp_digits": []
-            }
-            user_states[user_id] = new_state
-            pad_text, pad_btns = build_login_pad_view(phone, [])
-            await msg.edit(
-                f"📩 **تم إرسال الكود إلى `{phone}`!**\n\n{pad_text}",
-                buttons=pad_btns
-            )
-        except Exception as e:
-            await _safe_disconnect(client)
-            user_states.pop(user_id, None)
-            await msg.edit(f"❌ حدث خطأ أثناء إرسال الكود:\n`{e}`", buttons=[[Button.inline("🔙 رجوع", b"main_menu")]])
+        msg = await event.respond("⏳ جاري الاتصال بتليجرام وطلب كود التحقق...")
+        state_info["phone"] = phone
+        await _send_login_code_for_state(msg, user_id, state_info)
 
     elif state == "awaiting_code":
         raw_text = (event.text or "").strip()
@@ -1012,12 +1265,14 @@ async def message_handler(event):
 
         client = state_info.get("client")
         phone = state_info.get("phone")
+        acc_api_id = state_info.get("api_id", DEFAULT_API_ID)
+        acc_api_hash = state_info.get("api_hash", DEFAULT_API_HASH)
         try:
             if not client or not client.is_connected():
-                client = TelegramClient(StringSession(), API_ID, API_HASH)
+                client = TelegramClient(StringSession(), acc_api_id, acc_api_hash)
                 await client.connect()
             await client.sign_in(password=password)
-            await _complete_account_login(event, user_id, phone, client)
+            await _complete_account_login(event, user_id, phone, client, state_info=state_info)
         except PasswordHashInvalidError:
             await event.respond("❌ كلمة المرور غير صحيحة، أعد المحاولة:")
         except Exception as e:
@@ -1096,6 +1351,37 @@ async def callback_handler(event):
             text, buttons = get_main_menu(user_id)
             await event.edit(text, buttons=buttons)
 
+        elif data == "account_api_menu":
+            user_states.pop(user_id, None)
+            text, buttons = get_account_api_menu(user_id)
+            await event.edit(text, buttons=buttons)
+
+        elif data == "add_account_custom_api":
+            prev_st = user_states.get(user_id)
+            if prev_st and "client" in prev_st:
+                await _safe_disconnect(prev_st["client"])
+            user_states[user_id] = {
+                "state": "awaiting_acc_api_id",
+                "login_after_api": True
+            }
+            await event.edit(
+                "🔑 **تسجيل حساب جديد بـ API خاص**\n\n"
+                "أرسل أولاً **`api_id`** (أرقام فقط) الخاص بهذا الحساب:",
+                buttons=[[Button.inline("❌ إلغاء", b"account_api_menu")]]
+            )
+
+        elif data.startswith("set_acc_api:"):
+            target_ph = data.split(":", 1)[1]
+            user_states[user_id] = {
+                "state": "awaiting_acc_api_id",
+                "target_phone": target_ph
+            }
+            await event.edit(
+                f"🔑 **ضبط API الخاص بالحساب:** `{target_ph}`\n\n"
+                "أرسل أولاً **`api_id`** (أرقام فقط) لهذا الحساب:",
+                buttons=[[Button.inline("❌ إلغاء", b"account_api_menu")]]
+            )
+
         elif data.startswith("otp_d:"):
             st = user_states.get(user_id)
             if not st or st.get("state") != "awaiting_code":
@@ -1107,7 +1393,7 @@ async def callback_handler(event):
                 digits.append(digit)
             st["otp_digits"] = digits
             user_states[user_id] = st
-            pad_text, pad_btns = build_login_pad_view(st["phone"], digits)
+            pad_text, pad_btns = build_login_pad_view(st["phone"], digits, st.get("delivery_hint", ""), api_id=st.get("api_id"))
             await event.edit(pad_text, buttons=pad_btns)
 
         elif data == "otp_back":
@@ -1120,7 +1406,7 @@ async def callback_handler(event):
                 digits.pop()
             st["otp_digits"] = digits
             user_states[user_id] = st
-            pad_text, pad_btns = build_login_pad_view(st["phone"], digits)
+            pad_text, pad_btns = build_login_pad_view(st["phone"], digits, st.get("delivery_hint", ""), api_id=st.get("api_id"))
             await event.edit(pad_text, buttons=pad_btns)
 
         elif data == "otp_clear":
@@ -1130,8 +1416,33 @@ async def callback_handler(event):
                 return
             st["otp_digits"] = []
             user_states[user_id] = st
-            pad_text, pad_btns = build_login_pad_view(st["phone"], [])
+            pad_text, pad_btns = build_login_pad_view(st["phone"], [], st.get("delivery_hint", ""), api_id=st.get("api_id"))
             await event.edit(pad_text, buttons=pad_btns)
+
+        elif data == "otp_resend":
+            st = user_states.get(user_id)
+            if not st or st.get("state") != "awaiting_code":
+                await event.answer("انتهت جلسة الكود، ابدأ من جديد.", alert=True)
+                return
+            client = st.get("client")
+            phone = st.get("phone")
+            phone_code_hash = st.get("phone_code_hash")
+            acc_api_id = st.get("api_id", DEFAULT_API_ID)
+            acc_api_hash = st.get("api_hash", DEFAULT_API_HASH)
+            try:
+                if not client or not client.is_connected():
+                    client = TelegramClient(StringSession(), acc_api_id, acc_api_hash)
+                    await client.connect()
+                    st["client"] = client
+                resent = await client(ResendCodeRequest(phone_number=phone, phone_code_hash=phone_code_hash))
+                st["phone_code_hash"] = resent.phone_code_hash
+                st["delivery_hint"] = _describe_code_delivery(resent)
+                user_states[user_id] = st
+                await event.answer("🔄 تم طلب إعادة إرسال الكود!", alert=True)
+                pad_text, pad_btns = build_login_pad_view(phone, st.get("otp_digits", []), st["delivery_hint"], api_id=acc_api_id)
+                await event.edit(pad_text, buttons=pad_btns)
+            except Exception as e:
+                await event.answer(f"تعذر إعادة الإرسال: {e}", alert=True)
 
         elif data == "otp_submit":
             st = user_states.get(user_id)
@@ -1151,6 +1462,34 @@ async def callback_handler(event):
             save_data(db)
             text, buttons = get_main_menu(user_id)
             await event.edit(text, buttons=buttons)
+
+        elif data == "cooldown_menu":
+            user_states.pop(user_id, None)
+            text, buttons = get_cooldown_menu(user_id)
+            await event.edit(text, buttons=buttons)
+
+        elif data == "toggle_cooldown":
+            curr = db["users"][uid].get("cooldown_enabled", False)
+            db["users"][uid]["cooldown_enabled"] = not curr
+            save_data(db)
+            text, buttons = get_cooldown_menu(user_id)
+            await event.edit(text, buttons=buttons)
+
+        elif data == "set_cd_attempts":
+            user_states[user_id] = {"state": "awaiting_cd_attempts"}
+            await event.edit(
+                "🔢 **تحديد عدد المحاولات قبل الهدنة**\n\n"
+                "أرسل الآن عدد المحاولات (مثال: `20` أو `50` محاولة):",
+                buttons=[[Button.inline("❌ إلغاء", b"cooldown_menu")]]
+            )
+
+        elif data == "set_cd_minutes":
+            user_states[user_id] = {"state": "awaiting_cd_minutes"}
+            await event.edit(
+                "⏳ **تحديد مدة الراحة بالدقائق**\n\n"
+                "أرسل الآن عدد الدقائق التي يرتاح فيها الحساب (مثال: `5` أو `10` دقائق):",
+                buttons=[[Button.inline("❌ إلغاء", b"cooldown_menu")]]
+            )
 
         elif data == "delay_menu":
             user_states[user_id] = {"state": "awaiting_delay_seconds"}
@@ -1230,7 +1569,8 @@ async def callback_handler(event):
             user_states[user_id] = {"state": "awaiting_phone"}
             await event.edit(
                 "📲 **لوحة تسجيل حساب جديد للصيد**\n\n"
-                "أرسل رقم الهاتف الآن مع رمز الدولة (مثال: `+201012345678`):",
+                "أرسل رقم الهاتف الآن مع رمز الدولة (مثال: `+201012345678`):\n"
+                "*(لإضافة حساب بـ API خاص به استخدم زر 🔑 API الحساب)*",
                 buttons=[[Button.inline("❌ إلغاء", b"main_menu")]]
             )
 
@@ -1240,9 +1580,10 @@ async def callback_handler(event):
                 await event.answer("⚠️ لم تقم بإضافة أي أرقام بعد!", alert=True)
                 return
             buttons = []
-            for ph in accounts.keys():
+            for ph, info in accounts.items():
+                api_tag = "🔑" if has_custom_api(info) else "⚙️"
                 buttons.append([
-                    Button.inline(f"📱 {ph}", b"noop"),
+                    Button.inline(f"{api_tag} {ph}", b"noop"),
                     Button.inline("🗑️ حذف", f"del_acc:{ph}".encode())
                 ])
             buttons.append([Button.inline("🔙 رجوع", b"main_menu")])
@@ -1260,19 +1601,21 @@ async def callback_handler(event):
         elif data == "start_snipe_menu":
             accounts = db["users"][uid].get("accounts", {})
             if not accounts:
-                await event.answer("⚠️ أضف رقماً واحداً على الأقل أولاً من زر (📲 لوحة تسجيل رقم)!", alert=True)
+                await event.answer("⚠️ أضف رقماً واحداً على الأقل أولاً من زر (📲 تسجيل رقم جديد)!", alert=True)
                 return
             buttons = [[Button.inline("🔥 اختيار الكل (تشغيل جميع الأرقام معاً)", b"run_snipe:ALL")]]
-            for ph in accounts.keys():
+            for ph, info in accounts.items():
                 is_run = user_id in active_tasks and ph in active_tasks[user_id] and not active_tasks[user_id][ph].done()
                 status_icon = "🟢 شغال" if is_run else "⚪ متوقف"
-                buttons.append([Button.inline(f"📱 {ph} ({status_icon})", f"run_snipe:{ph}".encode())])
+                api_icon = "🔑" if has_custom_api(info) else "⚙️"
+                buttons.append([Button.inline(f"{api_icon} {ph} ({status_icon})", f"run_snipe:{ph}".encode())])
             buttons.append([Button.inline("🔙 رجوع", b"main_menu")])
             pats_str = " | ".join(db["users"][uid].get("patterns") or [DEFAULT_PATTERN])
             await event.edit(
                 f"🚀 **اختر الحساب الذي تريد بدء الصيد عليه:**\n"
-                f"الأنماط المحددة (فحص عشوائي): `{pats_str}`\n"
-                f"الفاصل الزمني: {format_delay_label(db['users'][uid])}",
+                f"الأنماط المحددة: `{pats_str}`\n"
+                f"الفاصل الزمني: {format_delay_label(db['users'][uid])}\n"
+                f"نظام الهدنة: {format_cooldown_label(db['users'][uid])}",
                 buttons=buttons
             )
 
@@ -1287,8 +1630,8 @@ async def callback_handler(event):
             for ph in targets:
                 if ph in accounts:
                     stop_user_tasks(user_id, specific_phone=ph)
-                    session_str = accounts[ph]["session"]
-                    active_tasks[user_id][ph] = asyncio.create_task(sniper_worker(user_id, ph, session_str))
+                    acc_info = accounts[ph]
+                    active_tasks[user_id][ph] = asyncio.create_task(sniper_worker(user_id, ph, acc_info))
                     started += 1
 
             await event.answer(f"🚀 بدأ الصيد على {started} حساب!", alert=True)
