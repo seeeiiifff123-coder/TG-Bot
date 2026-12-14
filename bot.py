@@ -4,485 +4,408 @@ import os
 import random
 import secrets
 import time
-from dataclasses import dataclass, field
 from typing import Any, Optional
 
-import aiohttp
 from telethon import Button, TelegramClient, events
 from telethon.errors import FloodWaitError, SessionPasswordNeededError
+from telethon.tl.functions.payments import GetResaleStarGiftsRequest
 
-# ==================== الإعدادات الأساسية ====================
+# ==================== الإعدادات ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9282702185:AAGZu0RBpf8Qe_-i_NjorzgkP53Z4Xco8sA")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "8084315215"))
-
-# يفضل وضع API_ID و API_HASH في Environment Variables على Railway، أو تعديلهما هنا
-API_ID = int(os.getenv("API_ID", "0"))
-API_HASH = os.getenv("API_HASH", "")
+OWNER_ID = int(os.getenv("OWNER_ID", os.getenv("ADMIN_ID", "8084315215")))
+DEFAULT_API_ID = int(os.getenv("DEFAULT_API_ID", os.getenv("API_ID", "34290289")))
+DEFAULT_API_HASH = os.getenv("DEFAULT_API_HASH", os.getenv("API_HASH", "2916ec8617115276ffd9da9391b40805"))
 
 DATA_FILE = "bot_state.json"
 USER_SESSION_NAME = "monitor_user_session"
-BOT_SESSION_NAME = "controller_bot_session"
+BOT_SESSION_NAME = "panel_bot_session"
+
+DEFAULT_STATE: dict[str, Any] = {
+    "mode": "BOTH",          # "TON", "STARS", "BOTH"
+    "max_diff_pct": 15.0,    # يساوي الفلور أو أقل أو أعلى لحد +15%
+    "interval_sec": 6.0,     # فاصل زمني مريح لحساب واحد لتفادي FloodWait
+    "running": False,
+    "codes": {},             # code -> {"expires_at": ts, "used_by": int | None}
+    "authorized_users": [OWNER_ID],
+    "floors": {},            # "CURRENCY::GIFT::BACKDROP" أو "CURRENCY::GIFT::__ALL__"
+    "seen_deals": [],
+    "login_phone": None,
+    "phone_code_hash": None,
+}
 
 
-@dataclass
-class State:
-    mode: str = "BOTH"  # "TON", "STARS", "BOTH"
-    max_diff_pct: float = 15.0
-    interval_sec: float = 5.0  # فاصل آمن لحساب واحد
-    floor_refresh_sec: float = 35.0
-    running: bool = False
-    codes: dict[str, dict[str, Any]] = field(default_factory=dict)
-    authorized_users: list[int] = field(default_factory=lambda: [ADMIN_ID])
-    # تخزين الفلور: مفتاح "gift::backdrop" وأيضاً "gift::__ALL__"
-    floors: dict[str, float] = field(default_factory=dict)
-    seen_deals: list[str] = field(default_factory=list)
-    last_floor_update: float = 0.0
-    login_phone: Optional[str] = None
-    phone_code_hash: Optional[str] = None
-
-
-state = State()
-
-# حالات المحادثة المؤقتة للأدمن والمستخدمين (في الذاكرة)
-# user_id -> {"step": ..., "keypad": str, "prompt_msg_id": int, "target_user": Optional[int]}
-user_sessions_ui: dict[int, dict[str, Any]] = {}
-
-user_client: Optional[TelegramClient] = None
-bot_client: TelegramClient = TelegramClient(BOT_SESSION_NAME, API_ID or 1, API_HASH or "placeholder")
-
-
-# ==================== حفظ واسترجاع الحالة ====================
-def load_state() -> None:
+def load_state() -> dict[str, Any]:
     if not os.path.exists(DATA_FILE):
-        save_state()
-        return
+        save_state(DEFAULT_STATE)
+        return json.loads(json.dumps(DEFAULT_STATE))
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        state.mode = raw.get("mode", "BOTH")
-        state.max_diff_pct = float(raw.get("max_diff_pct", 15.0))
-        state.interval_sec = float(raw.get("interval_sec", 5.0))
-        state.floor_refresh_sec = float(raw.get("floor_refresh_sec", 35.0))
-        state.running = bool(raw.get("running", False))
-        state.codes = raw.get("codes", {})
-        auth = set(raw.get("authorized_users", []))
-        auth.add(ADMIN_ID)
-        state.authorized_users = list(auth)
-        state.floors = raw.get("floors", {})
-        state.seen_deals = raw.get("seen_deals", [])[-3000:]
-    except Exception as e:
-        print(f"[State Load Warning] {e}")
+            data = json.load(f)
+        for k, v in DEFAULT_STATE.items():
+            if k not in data:
+                data[k] = json.loads(json.dumps(v))
+        if OWNER_ID not in data["authorized_users"]:
+            data["authorized_users"].append(OWNER_ID)
+        return data
+    except Exception:
+        return json.loads(json.dumps(DEFAULT_STATE))
 
 
-def save_state() -> None:
-    tmp_file = f"{DATA_FILE}.tmp"
-    payload = {
-        "mode": state.mode,
-        "max_diff_pct": state.max_diff_pct,
-        "interval_sec": state.interval_sec,
-        "floor_refresh_sec": state.floor_refresh_sec,
-        "running": state.running,
-        "codes": state.codes,
-        "authorized_users": state.authorized_users,
-        "floors": state.floors,
-        "seen_deals": state.seen_deals[-3000:],
-    }
-    with open(tmp_file, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_file, DATA_FILE)
+def save_state(state: dict[str, Any]) -> None:
+    tmp = f"{DATA_FILE}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, DATA_FILE)
 
 
-def is_authorized(user_id: int) -> bool:
-    return user_id == ADMIN_ID or user_id in state.authorized_users
+def is_authorized(state: dict[str, Any], uid: int) -> bool:
+    return uid == OWNER_ID or uid in state["authorized_users"]
 
 
-# ==================== لوحات الأزرار (Inline Keyboards) ====================
-def activation_keyboard():
-    return [
-        [Button.inline("🔑 إدخال كود التفعيل", b"act_enter_code")],
-    ]
+state: dict[str, Any] = load_state()
+ui_flows: dict[int, dict[str, Any]] = {}
+
+user_client: Optional[TelegramClient] = None
+bot_client: TelegramClient = TelegramClient(
+    BOT_SESSION_NAME,
+    DEFAULT_API_ID,
+    DEFAULT_API_HASH,
+)
 
 
-def main_panel_keyboard(user_id: int):
-    run_label = "إيقاف المراقبة ⏸️" if state.running else "تشغيل المراقبة ▶️"
+# ==================== لوحات الأزرار ====================
+def lock_keyboard():
+    return [[Button.inline("🔑 إدخال كود التفعيل", b"enter_code")]]
+
+
+def main_keyboard(uid: int):
+    run_txt = "إيقاف المراقبة ⏸️" if state["running"] else "تشغيل المراقبة ▶️"
     rows = [
         [
-            Button.inline(f"العملة: {state.mode}", b"btn_mode"),
-            Button.inline(f"الحد: +{state.max_diff_pct:.1f}%", b"btn_diff"),
+            Button.inline(f"العملة: {state['mode']}", b"toggle_mode"),
+            Button.inline(f"الحد: +{state['max_diff_pct']:.0f}%", b"cycle_diff"),
         ],
         [
-            Button.inline(f"الفحص: {state.interval_sec:.1f}s", b"btn_interval"),
-            Button.inline(run_label, b"btn_toggle_run"),
+            Button.inline(f"الفحص: {state['interval_sec']:.0f}s", b"cycle_interval"),
+            Button.inline(run_txt, b"toggle_run"),
         ],
     ]
-    if user_id == ADMIN_ID:
+    if uid == OWNER_ID:
         rows.append([
-            Button.inline("📱 ربط حساب المراقبة", b"admin_login_start"),
-            Button.inline("🎟️ إدارة الأكواد", b"admin_codes_menu"),
+            Button.inline("📱 تسجيل دخول بالرقم", b"start_phone_login"),
+            Button.inline("🎟️ كود 7 أيام", b"gen_code:7"),
         ])
         rows.append([
-            Button.inline("🔄 تحديث الفلور الآن", b"admin_refresh_floor"),
-            Button.inline("📊 الحالة", b"btn_status"),
+            Button.inline("🎟️ كود 30 يوم", b"gen_code:30"),
+            Button.inline("📊 الحالة", b"status"),
         ])
     else:
-        rows.append([Button.inline("📊 الحالة", b"btn_status")])
+        rows.append([Button.inline("📊 الحالة", b"status")])
     return rows
 
 
-def admin_codes_keyboard():
+def keypad_keyboard(digits: str):
+    shown = digits if digits else "—"
     return [
-        [
-            Button.inline("➕ كود يوم واحد", b"gen_code:1"),
-            Button.inline("➕ كود 7 أيام", b"gen_code:7"),
-        ],
-        [
-            Button.inline("➕ كود 30 يوم", b"gen_code:30"),
-            Button.inline("📋 عرض الأكواد", b"list_codes"),
-        ],
-        [Button.inline("⬅️ رجوع للوحة", b"back_panel")],
+        [Button.inline(f"الكود: {shown}", b"noop")],
+        [Button.inline("1", b"kp:1"), Button.inline("2", b"kp:2"), Button.inline("3", b"kp:3")],
+        [Button.inline("4", b"kp:4"), Button.inline("5", b"kp:5"), Button.inline("6", b"kp:6")],
+        [Button.inline("7", b"kp:7"), Button.inline("8", b"kp:8"), Button.inline("9", b"kp:9")],
+        [Button.inline("⌫ مسح", b"kp:back"), Button.inline("0", b"kp:0"), Button.inline("🧹 مسح الكل", b"kp:clear")],
+        [Button.inline("✅ تأكيد الدخول", b"kp:confirm"), Button.inline("❌ إلغاء", b"kp:cancel")],
     ]
 
 
-def keypad_keyboard(current_digits: str, confirm_data: bytes, cancel_data: bytes):
-    digits_display = current_digits if current_digits else "—"
-    return [
-        [Button.inline(f"المدخل: {digits_display}", b"noop")],
-        [
-            Button.inline("1", b"kp:1"),
-            Button.inline("2", b"kp:2"),
-            Button.inline("3", b"kp:3"),
-        ],
-        [
-            Button.inline("4", b"kp:4"),
-            Button.inline("5", b"kp:5"),
-            Button.inline("6", b"kp:6"),
-        ],
-        [
-            Button.inline("7", b"kp:7"),
-            Button.inline("8", b"kp:8"),
-            Button.inline("9", b"kp:9"),
-        ],
-        [
-            Button.inline("⌫ مسح آخر رقم", b"kp:back"),
-            Button.inline("0", b"kp:0"),
-            Button.inline("🧹 تفريغ", b"kp:clear"),
-        ],
-        [
-            Button.inline("✅ تأكيد", confirm_data),
-            Button.inline("❌ إلغاء", cancel_data),
-        ],
-    ]
-
-
-# ==================== حساب الفلور والفلترة ====================
-def get_floor_for_item(gift_name: str, backdrop: str, currency: str) -> Optional[float]:
-    g = (gift_name or "").strip().lower()
-    b = (backdrop or "").strip().lower()
+# ==================== الفلور والفلترة ====================
+def get_floor(gift_name: str, backdrop: str, currency: str) -> Optional[float]:
     c = currency.upper()
+    g = gift_name.strip().lower()
+    b = backdrop.strip().lower()
+    floors = state["floors"]
 
     if b:
-        exact_key = f"{c}::{g}::{b}"
-        if exact_key in state.floors and state.floors[exact_key] > 0:
-            return float(state.floors[exact_key])
+        exact_k = f"{c}::{g}::{b}"
+        if float(floors.get(exact_k, 0)) > 0:
+            return float(floors[exact_k])
 
-    all_key = f"{c}::{g}::__ALL__"
-    if all_key in state.floors and state.floors[all_key] > 0:
-        return float(state.floors[all_key])
+    all_k = f"{c}::{g}::__ALL__"
+    if float(floors.get(all_k, 0)) > 0:
+        return float(floors[all_k])
 
     return None
 
 
-def update_floor_from_deal(gift_name: str, backdrop: str, currency: str, price: float) -> None:
+def update_floor(gift_name: str, backdrop: str, currency: str, price: float) -> None:
     if price <= 0:
         return
-    g = (gift_name or "").strip().lower()
-    b = (backdrop or "").strip().lower()
     c = currency.upper()
+    g = gift_name.strip().lower()
+    b = backdrop.strip().lower()
     changed = False
 
     if b:
-        exact_key = f"{c}::{g}::{b}"
-        cur_exact = state.floors.get(exact_key)
-        if cur_exact is None or price < cur_exact:
-            state.floors[exact_key] = price
+        exact_k = f"{c}::{g}::{b}"
+        if exact_k not in state["floors"] or price < float(state["floors"][exact_k]):
+            state["floors"][exact_k] = price
             changed = True
 
-    all_key = f"{c}::{g}::__ALL__"
-    cur_all = state.floors.get(all_key)
-    if cur_all is None or price < cur_all:
-        state.floors[all_key] = price
+    all_k = f"{c}::{g}::__ALL__"
+    if all_k not in state["floors"] or price < float(state["floors"][all_k]):
+        state["floors"][all_k] = price
         changed = True
 
     if changed:
-        save_state()
+        save_state(state)
 
 
-def evaluate_deal(item: dict[str, Any]) -> tuple[bool, float, Optional[float]]:
-    currency = str(item.get("currency", "")).upper()
-    if state.mode != "BOTH" and state.mode != currency:
-        return False, 0.0, None
+async def fetch_telegram_resale_items() -> list[dict[str, Any]]:
+    """
+    مراقبة سوق هدايا تليجرام من الحساب المسجل بالرقم بهدوء.
+    """
+    global user_client
+    if user_client is None or not user_client.is_connected():
+        return []
+    if not await user_client.is_user_authorized():
+        return []
 
+    results: list[dict[str, Any]] = []
     try:
-        price = float(item["price"])
-    except (KeyError, TypeError, ValueError):
-        return False, 0.0, None
+        res = await user_client(
+            GetResaleStarGiftsRequest(
+                gift_id=0,
+                offset="",
+                limit=20,
+                sort_by_price=False,
+            )
+        )
+        gifts = getattr(res, "gifts", None) or []
+        for g in gifts:
+            gift_id = str(getattr(g, "id", getattr(g, "slug", "")))
+            title = str(getattr(g, "title", getattr(g, "slug", f"Gift {gift_id}")))
+            gift_name = str(getattr(g, "title", title)).split("#")[0].strip()
+            backdrop = str(getattr(g, "backdrop_name", "") or "")
+            stars_price = getattr(g, "resale_stars", None)
+            ton_price = getattr(g, "resale_ton_amount", None)
 
-    if price <= 0:
-        return False, 0.0, None
+            if stars_price is not None and float(stars_price) > 0:
+                results.append({
+                    "id": gift_id,
+                    "title": title,
+                    "gift_name": gift_name,
+                    "backdrop": backdrop,
+                    "currency": "STARS",
+                    "price": float(stars_price),
+                    "url": f"https://t.me/nft/{getattr(g, 'slug', '')}" if getattr(g, "slug", "") else "",
+                })
+            if ton_price is not None and float(ton_price) > 0:
+                ton_val = float(ton_price) / 1e9 if float(ton_price) > 100000 else float(ton_price)
+                results.append({
+                    "id": gift_id,
+                    "title": title,
+                    "gift_name": gift_name,
+                    "backdrop": backdrop,
+                    "currency": "TON",
+                    "price": ton_val,
+                    "url": f"https://t.me/nft/{getattr(g, 'slug', '')}" if getattr(g, "slug", "") else "",
+                })
+    except FloodWaitError as fw:
+        print(f"[FloodWait in resale fetch] {fw.seconds}s")
+        await asyncio.sleep(fw.seconds + 3)
+    except Exception as e:
+        print(f"[Resale Fetch Info] {e}")
 
-    gift_name = str(item.get("gift_name", item.get("title", "")))
-    backdrop = str(item.get("backdrop", ""))
-
-    floor_val = get_floor_for_item(gift_name, backdrop, currency)
-    if floor_val is None or floor_val <= 0:
-        return False, 0.0, None
-
-    diff_pct = ((price - floor_val) / floor_val) * 100.0
-    if diff_pct <= state.max_diff_pct:
-        return True, diff_pct, floor_val
-
-    return False, diff_pct, floor_val
-
-
-# ==================== جلب البيانات (قابل للربط بالماركت أو تليجرام) ====================
-async def refresh_floors_catalog() -> None:
-    """
-    تحديث جدول الفلور (حسب الهدية + الخلفية، والفلور العام).
-    يُستدعى كل فترة زمنية متباعدة (مثلاً كل 35 ثانية) لتقليل الضغط.
-    """
-    state.last_floor_update = time.time()
-    # ضع هنا منطق جلب أسعار الفلور من API الماركت أو سوق الهدايا إذا كان متاحاً كقائمة مجمّعة
-    await asyncio.sleep(0.1)
-
-
-async def fetch_recent_listings() -> list[dict[str, Any]]:
-    """
-    إرجاع أحدث الهدايا المعروضة للبيع.
-    الشكل المتوقع لكل عنصر:
-    {
-        "id": "195267",
-        "title": "Myth Mask #195267",
-        "gift_name": "Myth Mask",
-        "backdrop": "Black",
-        "currency": "TON",  # أو "STARS"
-        "price": 13.5,
-        "url": "https://t.me/..."
-    }
-    """
-    return []
+    return results
 
 
-# ==================== حلقة المراقبة الآمنة ====================
+# ==================== حلقة المراقبة ====================
 async def monitor_loop() -> None:
     while True:
         try:
-            if not state.running:
-                await asyncio.sleep(2.0)
+            if not state["running"]:
+                await asyncio.sleep(2.5)
                 continue
 
-            now = time.time()
-            if now - state.last_floor_update >= state.floor_refresh_sec:
-                await refresh_floors_catalog()
+            items = await fetch_telegram_resale_items()
 
-            listings = await fetch_recent_listings()
-
-            for item in listings:
-                deal_id = str(item.get("id", ""))
+            for item in items:
                 currency = str(item.get("currency", "")).upper()
-                price = float(item.get("price", 0))
-                gift_name = str(item.get("gift_name", item.get("title", "Gift")))
-                backdrop = str(item.get("backdrop", ""))
-
-                # تحديث الفلور لو ظهر سعر أقل من المسجل
-                update_floor_from_deal(gift_name, backdrop, currency, price)
-
-                uid = f"{currency}:{deal_id}:{price}"
-                if uid in state.seen_deals:
+                if state["mode"] != "BOTH" and state["mode"] != currency:
                     continue
 
-                ok, diff_pct, floor_val = evaluate_deal(item)
-                if ok and floor_val is not None:
-                    state.seen_deals.append(uid)
-                    if len(state.seen_deals) > 3000:
-                        state.seen_deals = state.seen_deals[-3000:]
-                    save_state()
+                price = float(item.get("price", 0) or 0)
+                if price <= 0:
+                    continue
 
-                    sign = "+" if diff_pct > 0 else ""
-                    backdrop_line = f"🎨 الخلفية: `{backdrop}`\n" if backdrop else ""
-                    url_line = f"🔗 {item['url']}\n" if item.get("url") else ""
+                gift_name = str(item.get("gift_name") or item.get("title") or "Gift")
+                backdrop = str(item.get("backdrop") or "")
+                deal_id = str(item.get("id") or "")
 
-                    msg = (
-                        f"🎁 **{item.get('title', gift_name)}**\n"
-                        f"{backdrop_line}"
-                        f"💎 السعر: `{price} {currency}`\n"
-                        f"📉 الفلور: `{floor_val} {currency}`\n"
-                        f"📊 الفارق: `{sign}{diff_pct:.2f}%`\n"
-                        f"{url_line}"
-                    )
+                update_floor(state, gift_name, backdrop, currency, price)
+                floor_val = get_floor(state, gift_name, backdrop, currency)
+                if floor_val is None or floor_val <= 0:
+                    continue
 
-                    for target_uid in list(state.authorized_users):
-                        try:
-                            await bot_client.send_message(target_uid, msg)
-                            await asyncio.sleep(0.25)
-                        except FloodWaitError as fw:
-                            await asyncio.sleep(fw.seconds + 2)
-                        except Exception as send_err:
-                            print(f"[Notify Error to {target_uid}] {send_err}")
+                diff_pct = ((price - floor_val) / floor_val) * 100.0
+                if diff_pct > float(state["max_diff_pct"]):
+                    continue
 
-            # فاصل زمني آمن + عشوائية بسيطة لتفادي الأنماط الثابتة
-            sleep_for = max(2.0, state.interval_sec) + random.uniform(0.3, 0.9)
-            await asyncio.sleep(sleep_for)
+                uid = f"{currency}:{deal_id}:{price}"
+                if uid in state["seen_deals"]:
+                    continue
+
+                state["seen_deals"].append(uid)
+                state["seen_deals"] = state["seen_deals"][-3000:]
+                save_state(state)
+
+                sign = "+" if diff_pct > 0 else ""
+                backdrop_line = f"🎨 الخلفية: `{backdrop}`\n" if backdrop else ""
+                url_line = f"🔗 {item['url']}\n" if item.get("url") else ""
+
+                msg = (
+                    f"🎁 **{item.get('title', gift_name)}**\n"
+                    f"{backdrop_line}"
+                    f"💎 السعر: `{price} {currency}`\n"
+                    f"📉 الفلور: `{floor_val} {currency}`\n"
+                    f"📊 الفرق: `{sign}{diff_pct:.2f}%`\n"
+                    f"{url_line}"
+                )
+
+                for target_uid in list(state["authorized_users"]):
+                    try:
+                        await bot_client.send_message(target_uid, msg)
+                        await asyncio.sleep(0.3)
+                    except FloodWaitError as fw:
+                        await asyncio.sleep(fw.seconds + 2)
+                    except Exception:
+                        pass
+
+            delay = max(4.0, float(state["interval_sec"])) + random.uniform(0.5, 1.5)
+            await asyncio.sleep(delay)
 
         except FloodWaitError as fw:
-            print(f"[FloodWait in Monitor] Sleeping {fw.seconds + 3}s")
-            state.interval_sec = min(15.0, state.interval_sec + 1.5)
+            state["interval_sec"] = min(20.0, float(state["interval_sec"]) + 2.0)
             save_state()
             await asyncio.sleep(fw.seconds + 3)
         except Exception as e:
             print(f"[Monitor Loop Error] {e}")
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(6.0)
 
 
-# ==================== معالجة أوامر وأزرار البوت ====================
+# ==================== أوامر وأزرار البوت ====================
 @bot_client.on(events.NewMessage(pattern=r"^/start(?:\s+(.+))?$"))
 async def on_start(event):
     sender_id = event.sender_id
-    arg_code = (event.pattern_match.group(1) or "").strip().upper()
+    code_arg = (event.pattern_match.group(1) or "").strip().upper()
 
-    if arg_code and not is_authorized(sender_id):
-        await try_activate_code(event, sender_id, arg_code)
+    if code_arg and not is_authorized(state, sender_id):
+        info = state["codes"].get(code_arg)
+        now = time.time()
+        if info and info.get("used_by") is None and float(info.get("expires_at", 0)) > now:
+            info["used_by"] = sender_id
+            state["authorized_users"].append(sender_id)
+            save_state(state)
+            await event.respond("✅ تم تفعيل الكود بنجاح!", buttons=main_keyboard(sender_id))
+            return
+        await event.respond("❌ الكود غير صالح أو منتهي أو مستخدم.", buttons=lock_keyboard())
         return
 
-    if not is_authorized(sender_id):
-        await event.respond(
-            "🔒 **هذا البوت يعمل بكود تفعيل فقط.**\n"
-            "اضغط على الزر بالأسفل لإدخال الكود أو أرسل `/start الكود`.",
-            buttons=activation_keyboard(),
-        )
+    if not is_authorized(state, sender_id):
+        await event.respond("🔒 البوت يعمل بكود تفعيل فقط.", buttons=lock_keyboard())
         return
 
-    await event.respond(
-        "🎛️ **لوحة التحكم الرئيسية**",
-        buttons=main_panel_keyboard(sender_id),
-    )
-
-
-async def try_activate_code(event_or_cb, user_id: int, code: str) -> bool:
-    code = code.strip().upper()
-    info = state.codes.get(code)
-    now = time.time()
-
-    if not info:
-        await event_or_cb.respond("❌ الكود غير موجود.", buttons=activation_keyboard())
-        return False
-    if info.get("used_by") is not None:
-        await event_or_cb.respond("❌ هذا الكود مستخدم من قبل.", buttons=activation_keyboard())
-        return False
-    if float(info.get("expires_at", 0)) <= now:
-        await event_or_cb.respond("❌ صلاحية هذا الكود منتهية.", buttons=activation_keyboard())
-        return False
-
-    info["used_by"] = user_id
-    info["used_at"] = now
-    if user_id not in state.authorized_users:
-        state.authorized_users.append(user_id)
-    save_state()
-
-    await event_or_cb.respond(
-        "✅ **تم تفعيل الكود بنجاح!**\nمرحباً بك في لوحة التحكم.",
-        buttons=main_panel_keyboard(user_id),
-    )
-    return True
+    await event.respond("🎛️ **لوحة التحكم**", buttons=main_keyboard(sender_id))
 
 
 @bot_client.on(events.NewMessage)
-async def on_text_message(event):
+async def on_text(event):
     if event.text and event.text.startswith("/"):
         return
 
-    sender_id = event.sender_id
-    ui = user_sessions_ui.get(sender_id)
-    if not ui:
+    uid = event.sender_id
+    flow = ui_flows.get(uid)
+    if not flow:
         return
 
-    step = ui.get("step")
-    text = (event.text or "").strip()
+    step = flow.get("step")
+    txt = (event.text or "").strip()
 
-    # 1. إدخال كود التفعيل نصياً
-    if step == "await_activation_code":
-        user_sessions_ui.pop(sender_id, None)
-        await try_activate_code(event, sender_id, text)
+    if step == "waiting_activation_code":
+        ui_flows.pop(uid, None)
+        code = txt.upper()
+        info = state["codes"].get(code)
+        now = time.time()
+        if info and info.get("used_by") is None and float(info.get("expires_at", 0)) > now:
+            info["used_by"] = uid
+            if uid not in state["authorized_users"]:
+                state["authorized_users"].append(uid)
+            save_state(state)
+            await event.respond("✅ تم التفعيل بنجاح!", buttons=main_keyboard(uid))
+        else:
+            await event.respond("❌ الكود غير صحيح أو منتهي.", buttons=lock_keyboard())
         return
 
-    # 2. خطوات ربط حساب المراقبة للأدمن فقط
-    if sender_id != ADMIN_ID:
+    if uid != OWNER_ID:
         return
 
     global user_client
 
-    if step == "await_phone":
-        if not API_ID or not API_HASH:
-            user_sessions_ui.pop(sender_id, None)
-            await event.respond("⚠️ تأكد من ضبط `API_ID` و `API_HASH` أولاً في إعدادات السيرفر/الكود.")
-            return
-
-        phone = text.replace(" ", "")
-        await event.respond("⏳ جاري إرسال كود الدخول بهدوء...")
-        await asyncio.sleep(1.5)
+    if step == "waiting_phone":
+        phone = txt.replace(" ", "")
+        await event.respond("⏳ جاري طلب الكود بالراحة لتفادي أي حظر مؤقت...")
+        await asyncio.sleep(2.0)
 
         try:
             if user_client is None:
-                user_client = TelegramClient(USER_SESSION_NAME, API_ID, API_HASH)
+                user_client = TelegramClient(USER_SESSION_NAME, DEFAULT_API_ID, DEFAULT_API_HASH)
             if not user_client.is_connected():
                 await user_client.connect()
 
             sent = await user_client.send_code_request(phone)
-            state.login_phone = phone
-            state.phone_code_hash = sent.phone_code_hash
-            save_state()
+            state["login_phone"] = phone
+            state["phone_code_hash"] = sent.phone_code_hash
+            save_state(state)
 
-            ui["step"] = "keypad_code"
-            ui["keypad"] = ""
+            flow["step"] = "keypad_code"
+            flow["digits"] = ""
             await event.respond(
-                "🔢 **أدخل كود التحقق من لوحة الأرقام بالأسفل:**",
-                buttons=keypad_keyboard("", b"confirm_login_code", b"cancel_flow"),
+                "🔢 **اكتب كود الدخول من لوحة الأرقام بالأسفل:**",
+                buttons=keypad_keyboard(""),
             )
         except FloodWaitError as fw:
-            user_sessions_ui.pop(sender_id, None)
-            await event.respond(f"⏳ تليجرام طلب انتظار `{fw.seconds}` ثانية بسبب كثرة المحاولات. جرّب لاحقاً.")
+            ui_flows.pop(uid, None)
+            await event.respond(f"⏳ تليجرام طلب انتظار `{fw.seconds}` ثانية. انتظر ثم جرّب تاني.")
         except Exception as e:
-            user_sessions_ui.pop(sender_id, None)
-            await event.respond(f"❌ تعذر إرسال الكود: `{e}`")
+            ui_flows.pop(uid, None)
+            await event.respond(f"❌ خطأ أثناء إرسال الكود: `{e}`")
         return
 
-    if step == "await_2fa":
-        await event.respond("🔐 جاري التحقق من رمز التحقق بخطوتين...")
-        await asyncio.sleep(1.2)
+    if step == "waiting_2fa":
+        await event.respond("🔐 جاري التحقق من الرمز الثاني (2FA)...")
+        await asyncio.sleep(1.5)
         try:
             if user_client is None or not user_client.is_connected():
-                user_client = TelegramClient(USER_SESSION_NAME, API_ID, API_HASH)
+                user_client = TelegramClient(USER_SESSION_NAME, DEFAULT_API_ID, DEFAULT_API_HASH)
                 await user_client.connect()
 
-            await user_client.sign_in(password=text)
+            await user_client.sign_in(password=txt)
             me = await user_client.get_me()
-            user_sessions_ui.pop(sender_id, None)
-            state.phone_code_hash = None
-            save_state()
+            ui_flows.pop(uid, None)
+            state["phone_code_hash"] = None
+            save_state(state)
 
             await event.respond(
-                f"✅ **تم تسجيل الدخول بنجاح!**\n"
-                f"الحساب: `{getattr(me, 'first_name', '')}` (`{me.id}`)",
-                buttons=main_panel_keyboard(sender_id),
+                f"✅ **تم تسجيل الدخول بنجاح!**\nالحساب: `{getattr(me, 'first_name', '')}` (`{me.id}`)",
+                buttons=main_keyboard(uid),
             )
         except FloodWaitError as fw:
-            await event.respond(f"⏳ انتظار إجباري `{fw.seconds}` ثانية، أعد المحاولة بعد انتهاء الوقت.")
+            await event.respond(f"⏳ انتظار `{fw.seconds}` ثانية، أعد المحاولة بعدها.")
         except Exception as e:
-            await event.respond(f"❌ رمز التحقق بخطوتين غير صحيح أو حدث خطأ: `{e}`\nأعد إرسال الرمز أو اضغط إلغاء.")
+            await event.respond(f"❌ الرمز الثاني غير صحيح أو حدث خطأ: `{e}`\nأعد إرساله أو اضغط إلغاء.")
         return
 
 
 @bot_client.on(events.CallbackQuery)
-async def on_callback(event):
+async def on_cb(event):
     uid = event.sender_id
     data = event.data
 
@@ -490,217 +413,165 @@ async def on_callback(event):
         await event.answer()
         return
 
-    # تفعيل كود لمستخدم غير مفعّل
-    if data == b"act_enter_code":
-        user_sessions_ui[uid] = {"step": "await_activation_code"}
+    if data == b"enter_code":
+        ui_flows[uid] = {"step": "waiting_activation_code"}
         await event.answer()
-        await event.respond("✍️ أرسل كود التفعيل الآن:")
+        await event.respond("✍️ أرسل كود التفعيل:")
         return
 
-    if not is_authorized(uid):
-        await event.answer("🔒 فعّل كوداً أولاً لاستخدام البوت.", alert=True)
+    if not is_authorized(state, uid):
+        await event.answer("🔒 فعّل كوداً أولاً.", alert=True)
         return
 
-    # أزرار لوحة الأرقام (Keypad) للكود
     if data.startswith(b"kp:"):
-        ui = user_sessions_ui.get(uid)
-        if not ui or ui.get("step") != "keypad_code":
+        flow = ui_flows.get(uid)
+        if not flow or flow.get("step") != "keypad_code":
             await event.answer("انتهت جلسة الإدخال.", alert=True)
             return
 
         action = data.decode().split(":", 1)[1]
-        cur = ui.get("keypad", "")
+        digits = flow.get("digits", "")
 
-        if action.isdigit():
-            if len(cur) < 10:
-                cur += action
+        if action.isdigit() and len(digits) < 10:
+            digits += action
         elif action == "back":
-            cur = cur[:-1]
+            digits = digits[:-1]
         elif action == "clear":
-            cur = ""
+            digits = ""
+        elif action == "cancel":
+            ui_flows.pop(uid, None)
+            await event.answer("تم الإلغاء")
+            await event.edit("🎛️ **لوحة التحكم**", buttons=main_keyboard(uid))
+            return
+        elif action == "confirm":
+            if not digits:
+                await event.answer("اكتب الكود من الأزرار أولاً.", alert=True)
+                return
+            await event.answer("جاري الدخول...")
+            await asyncio.sleep(1.5)
+            global user_client
+            try:
+                if user_client is None or not user_client.is_connected():
+                    user_client = TelegramClient(USER_SESSION_NAME, DEFAULT_API_ID, DEFAULT_API_HASH)
+                    await user_client.connect()
 
-        ui["keypad"] = cur
+                await user_client.sign_in(
+                    phone=state["login_phone"],
+                    code=digits,
+                    phone_code_hash=state["phone_code_hash"],
+                )
+                me = await user_client.get_me()
+                ui_flows.pop(uid, None)
+                state["phone_code_hash"] = None
+                save_state(state)
+
+                await event.edit(
+                    f"✅ **تم الدخول بنجاح!**\nالحساب: `{getattr(me, 'first_name', '')}` (`{me.id}`)",
+                    buttons=main_keyboard(uid),
+                )
+                return
+            except SessionPasswordNeededError:
+                flow["step"] = "waiting_2fa"
+                await event.edit(
+                    "🔐 **الحساب عليه رمز تحقق بخطوتين (2FA).**\nأرسل الرمز الثاني الآن في رسالة:"
+                )
+                return
+            except FloodWaitError as fw:
+                await event.edit(f"⏳ تليجرام طلب انتظار `{fw.seconds}` ثانية.")
+                return
+            except Exception as e:
+                flow["digits"] = ""
+                await event.edit(
+                    f"❌ خطأ في الكود: `{e}`\nأعد إدخاله من اللوحة:",
+                    buttons=keypad_keyboard(""),
+                )
+                return
+
+        flow["digits"] = digits
         await event.answer()
         try:
-            await event.edit(
-                "🔢 **أدخل كود التحقق من لوحة الأرقام بالأسفل:**",
-                buttons=keypad_keyboard(cur, b"confirm_login_code", b"cancel_flow"),
-            )
+            await event.edit("🔢 **اكتب كود الدخول من لوحة الأرقام بالأسفل:**", buttons=keypad_keyboard(digits))
         except Exception:
             pass
         return
 
-    if data == b"confirm_login_code" and uid == ADMIN_ID:
-        ui = user_sessions_ui.get(uid) or {}
-        code_val = ui.get("keypad", "").strip()
-        if not code_val:
-            await event.answer("أدخل الكود أولاً من اللوحة.", alert=True)
-            return
-
-        await event.answer("جاري تسجيل الدخول...")
-        await asyncio.sleep(1.2)
-
-        try:
-            if user_client is None or not user_client.is_connected():
-                user_client = TelegramClient(USER_SESSION_NAME, API_ID, API_HASH)
-                await user_client.connect()
-
-            await user_client.sign_in(
-                phone=state.login_phone,
-                code=code_val,
-                phone_code_hash=state.phone_code_hash,
-            )
-            me = await user_client.get_me()
-            user_sessions_ui.pop(uid, None)
-            state.phone_code_hash = None
-            save_state()
-
-            await event.edit(
-                f"✅ **تم ربط حساب المراقبة بنجاح!**\n"
-                f"الحساب: `{getattr(me, 'first_name', '')}` (`{me.id}`)",
-                buttons=main_panel_keyboard(uid),
-            )
-        except SessionPasswordNeededError:
-            ui["step"] = "await_2fa"
-            await event.edit(
-                "🔐 **الحساب محمي بكلمة مرور التحقق بخطوتين (2FA).**\n"
-                "أرسل الرمز الثاني الآن في رسالة:"
-            )
-        except FloodWaitError as fw:
-            await event.edit(f"⏳ تليجرام طلب انتظار `{fw.seconds}` ثانية.")
-        except Exception as e:
-            await event.edit(
-                f"❌ فشل تسجيل الدخول بالكود: `{e}`\nأعد إدخال الكود من اللوحة:",
-                buttons=keypad_keyboard("", b"confirm_login_code", b"cancel_flow"),
-            )
-        return
-
-    if data == b"cancel_flow":
-        user_sessions_ui.pop(uid, None)
-        await event.answer("تم الإلغاء")
-        await event.edit("🎛️ **لوحة التحكم الرئيسية**", buttons=main_panel_keyboard(uid))
-        return
-
-    # إعدادات اللوحة العامة
-    if data == b"btn_mode":
+    if data == b"toggle_mode":
         order = ["TON", "STARS", "BOTH"]
-        state.mode = order[(order.index(state.mode) + 1) % len(order)]
-        save_state()
-        await event.answer(f"الوضع: {state.mode}")
+        state["mode"] = order[(order.index(state["mode"]) + 1) % len(order)]
+        save_state(state)
+        await event.answer(f"الوضع: {state['mode']}")
 
-    elif data == b"btn_diff":
+    elif data == b"cycle_diff":
         diffs = [0.0, 5.0, 10.0, 15.0]
-        cur_idx = diffs.index(state.max_diff_pct) if state.max_diff_pct in diffs else -1
-        state.max_diff_pct = diffs[(cur_idx + 1) % len(diffs)]
-        save_state()
-        await event.answer(f"الحد الأقصى: +{state.max_diff_pct:.0f}%")
+        idx = diffs.index(state["max_diff_pct"]) if state["max_diff_pct"] in diffs else -1
+        state["max_diff_pct"] = diffs[(idx + 1) % len(diffs)]
+        save_state(state)
+        await event.answer(f"الحد: +{state['max_diff_pct']:.0f}%")
 
-    elif data == b"btn_interval":
-        intervals = [4.0, 6.0, 10.0]
-        cur_idx = intervals.index(state.interval_sec) if state.interval_sec in intervals else -1
-        state.interval_sec = intervals[(cur_idx + 1) % len(intervals)]
-        save_state()
-        await event.answer(f"الفحص كل: {state.interval_sec:.1f}s")
+    elif data == b"cycle_interval":
+        intervals = [5.0, 8.0, 12.0]
+        idx = intervals.index(state["interval_sec"]) if state["interval_sec"] in intervals else -1
+        state["interval_sec"] = intervals[(idx + 1) % len(intervals)]
+        save_state(state)
+        await event.answer(f"الفحص: {state['interval_sec']:.0f}s")
 
-    elif data == b"btn_toggle_run":
-        state.running = not state.running
-        save_state()
+    elif data == b"toggle_run":
+        state["running"] = not state["running"]
+        save_state(state)
         await event.answer("تم التحديث")
 
-    elif data == b"btn_status":
-        status_txt = (
-            f"📊 **حالة البوت:**\n"
-            f"• التشغيل: `{'يعمل ✅' if state.running else 'متوقف ⏸️'}`\n"
-            f"• العملة: `{state.mode}`\n"
-            f"• حد الفارق: `+{state.max_diff_pct:.1f}%`\n"
-            f"• فاصل الفحص: `{state.interval_sec:.1f}s`\n"
-            f"• عدد الفلورات المسجلة: `{len(state.floors)}`"
+    elif data == b"status":
+        logged = False
+        if user_client is not None and user_client.is_connected():
+            try:
+                logged = await user_client.is_user_authorized()
+            except Exception:
+                logged = False
+        txt = (
+            f"📊 **الحالة:**\n"
+            f"• الحساب المراقب: `{'متصل ✅' if logged else 'غير مسجل ❌'}`\n"
+            f"• التشغيل: `{'يعمل ✅' if state['running'] else 'متوقف ⏸️'}`\n"
+            f"• العملة: `{state['mode']}`\n"
+            f"• الحد: `+{state['max_diff_pct']:.0f}%`\n"
+            f"• الفحص: `{state['interval_sec']:.0f}s`"
         )
-        await event.answer("تم جلب الحالة")
-        await event.respond(status_txt, buttons=main_panel_keyboard(uid))
-        return
-
-    elif data == b"back_panel":
         await event.answer()
-        await event.edit("🎛️ **لوحة التحكم الرئيسية**", buttons=main_panel_keyboard(uid))
+        await event.respond(txt, buttons=main_keyboard(uid))
         return
 
-    # أزرار الأدمن فقط
-    elif uid == ADMIN_ID:
-        if data == b"admin_login_start":
-            user_sessions_ui[uid] = {"step": "await_phone"}
-            await event.answer()
-            await event.respond(
-                "📱 **أرسل رقم الهاتف الذي سيراقب منه البوت بالصيغة الدولية** (مثال: `+2010xxxxxxxx`):"
-            )
-            return
+    elif data == b"start_phone_login" and uid == OWNER_ID:
+        ui_flows[uid] = {"step": "waiting_phone"}
+        await event.answer()
+        await event.respond("📱 أرسل رقم الهاتف بالصيغة الدولية (مثال: `+2010xxxxxxxx`):")
+        return
 
-        elif data == b"admin_codes_menu":
-            await event.answer()
-            await event.edit("🎟️ **إدارة أكواد التفعيل**", buttons=admin_codes_keyboard())
-            return
-
-        elif data.startswith(b"gen_code:"):
-            days = int(data.decode().split(":", 1)[1])
-            new_code = secrets.token_hex(4).upper()
-            state.codes[new_code] = {
-                "expires_at": time.time() + days * 86400,
-                "used_by": None,
-                "created_at": time.time(),
-            }
-            save_state()
-            await event.answer("تم إنشاء الكود")
-            await event.respond(
-                f"🎟️ **تم توليد كود جديد (صالح {days} يوم):**\n"
-                f"الكود: `{new_code}`\n"
-                f"رابط/أمر التفعيل: `/start {new_code}`",
-                buttons=admin_codes_keyboard(),
-            )
-            return
-
-        elif data == b"list_codes":
-            now = time.time()
-            if not state.codes:
-                await event.answer("لا توجد أكواد بعد.", alert=True)
-                return
-            lines = ["📋 **الأكواد الحالية:**"]
-            for c_str, info in list(state.codes.items())[-15:]:
-                used = f"مستخدم ({info['used_by']})" if info.get("used_by") else "غير مستخدم"
-                exp = "منتهي" if float(info.get("expires_at", 0)) <= now else "ساري"
-                lines.append(f"• `{c_str}` — {exp} — {used}")
-            await event.answer()
-            await event.respond("\n".join(lines), buttons=admin_codes_keyboard())
-            return
-
-        elif data == b"admin_refresh_floor":
-            await event.answer("جاري تحديث الفلور...")
-            await refresh_floors_catalog()
-            await event.respond("✅ تم تحديث الفلور.", buttons=main_panel_keyboard(uid))
-            return
+    elif data.startswith(b"gen_code:") and uid == OWNER_ID:
+        days = int(data.decode().split(":", 1)[1])
+        new_code = secrets.token_hex(4).upper()
+        state["codes"][new_code] = {
+            "expires_at": time.time() + days * 86400,
+            "used_by": None,
+        }
+        save_state(state)
+        await event.answer("تم إنشاء الكود")
+        await event.respond(
+            f"🎟️ كود صالح {days} يوم:\n`{new_code}`\nأمر التفعيل: `/start {new_code}`",
+            buttons=main_keyboard(uid),
+        )
+        return
 
     try:
-        await event.edit(buttons=main_panel_keyboard(uid))
+        await event.edit(buttons=main_keyboard(uid))
     except Exception:
         pass
 
 
-# ==================== التشغيل الرئيسي ====================
 async def main() -> None:
     global user_client
-    load_state()
-
-    if API_ID and API_HASH:
-        user_client = TelegramClient(USER_SESSION_NAME, API_ID, API_HASH)
-        await user_client.connect()
-        if await user_client.is_user_authorized():
-            me = await user_client.get_me()
-            print(f"[User Session Ready] {me.id}")
-        else:
-            print("[User Session] Not logged in yet. Use panel button to login.")
+    user_client = TelegramClient(USER_SESSION_NAME, DEFAULT_API_ID, DEFAULT_API_HASH)
+    await user_client.connect()
 
     await bot_client.start(bot_token=BOT_TOKEN)
-    print("[Controller Bot Started]")
-
     asyncio.create_task(monitor_loop())
     await bot_client.run_until_disconnected()
 
