@@ -22,12 +22,15 @@ from telethon.errors import (
     PasswordHashInvalidError,
     PhoneNumberBannedError,
     PhoneNumberFloodError,
+    ChannelsAdminPublicTooMuchError,
+    ChatAdminRequiredError,
     RPCError
 )
-from telethon.tl.functions.account import CheckUsernameRequest, UpdateUsernameRequest
+from telethon.tl.functions.account import CheckUsernameRequest as AccountCheckUsernameRequest, UpdateUsernameRequest as AccountUpdateUsernameRequest
+from telethon.tl.functions.channels import CheckUsernameRequest as ChannelCheckUsernameRequest, UpdateUsernameRequest as ChannelUpdateUsernameRequest
 from telethon.tl.functions.auth import ResendCodeRequest
 from telethon.tl.functions.users import GetUsersRequest
-from telethon.tl.types import InputUserSelf
+from telethon.tl.types import InputUserSelf, Channel
 
 # ================= الإعدادات الأساسية =================
 OWNER_ID = 8084315215
@@ -134,6 +137,17 @@ def normalize_user_record(user_obj, user_id):
             elif isinstance(acc_info, str) and acc_info.strip():
                 clean_accounts[phone_key] = {"session": acc_info.strip()}
 
+    raw_channels = user_obj.get("channels")
+    clean_channels = {}
+    if isinstance(raw_channels, dict):
+        for ch_key, ch_info in raw_channels.items():
+            if isinstance(ch_info, dict) and ch_info.get("ref"):
+                clean_channels[str(ch_key)] = {
+                    "ref": str(ch_info["ref"]).strip(),
+                    "title": str(ch_info.get("title") or ch_info["ref"]).strip(),
+                    "selected": bool(ch_info.get("selected", True))
+                }
+
     return {
         "expires_at": 9999999999 if int(user_id) == OWNER_ID else user_obj.get("expires_at", 0),
         "sniped_count": int(user_obj.get("sniped_count", 0) or 0),
@@ -145,7 +159,8 @@ def normalize_user_record(user_obj, user_id):
         "cooldown_enabled": cooldown_enabled,
         "cooldown_attempts": cooldown_attempts,
         "cooldown_minutes": cooldown_minutes,
-        "accounts": clean_accounts
+        "accounts": clean_accounts,
+        "channels": clean_channels
     }
 
 
@@ -310,11 +325,28 @@ def format_cooldown_label(u_data):
 
 # ================= متغيرات التشغيل بالذاكرة =================
 user_states = {}
-active_tasks = {}
-live_logs = {}
+active_tasks = {}       # user_id -> {task_key: asyncio.Task}
+live_logs = {}          # user_id -> {task_key: dict}
 found_cache = set()
+user_tested_cache = {}  # user_id -> deque(maxlen=4000) لمنع تكرار نفس اليوزر بين القنوات والحسابات
 
 bot = TelegramClient("bot_session", DEFAULT_API_ID, DEFAULT_API_HASH)
+
+
+def pick_unique_username(user_id, pattern):
+    if user_id not in user_tested_cache:
+        user_tested_cache[user_id] = deque(maxlen=4000)
+    cache = user_tested_cache[user_id]
+
+    for _ in range(25):
+        candidate = generate_from_pattern(pattern)
+        if candidate not in cache:
+            cache.append(candidate)
+            return candidate
+
+    fallback = generate_from_pattern(pattern)
+    cache.append(fallback)
+    return fallback
 
 
 # ================= مولد اليوزرات الذكي =================
@@ -464,7 +496,7 @@ def generate_from_pattern(pattern_str):
     return result[:32]
 
 
-# ================= فحص حالة اليوزر على الحساب قبل التثبيت =================
+# ================= دوال مساعدة للاتصال =================
 async def get_current_account_username(client):
     try:
         users = await client(GetUsersRequest([InputUserSelf()]))
@@ -492,7 +524,28 @@ async def _safe_send(chat_id, text, buttons=None):
         pass
 
 
-# ================= محرك الصيد العشوائي + الهدنة + API خاص بكل حساب =================
+def parse_channel_identifier(raw_text):
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    if text.startswith("-100") and text[1:].isdigit():
+        return int(text)
+    if text.isdigit():
+        return int(f"-100{text}")
+    m = re.search(r"(?:https?://)?(?:t\.me|telegram\.me)/([a-zA-Z0-9_]{3,})", text)
+    if m:
+        uname = m.group(1)
+        if uname.lower() not in ("joinchat", "s", "c"):
+            return f"@{uname}"
+    if text.startswith("@"):
+        cleaned = "@" + re.sub(r"[^a-zA-Z0-9_]", "", text[1:])
+        return cleaned if len(cleaned) >= 4 else None
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9_]{2,}$", text):
+        return f"@{text}"
+    return None
+
+
+# ================= محرك الصيد على الحساب نفسه =================
 async def sniper_worker(user_id, phone, acc_info):
     uid = str(user_id)
     ensure_user(user_id)
@@ -500,7 +553,8 @@ async def sniper_worker(user_id, phone, acc_info):
     if user_id not in live_logs:
         live_logs[user_id] = {}
 
-    live_logs[user_id][phone] = {
+    log_key = f"📱 {phone}"
+    live_logs[user_id][log_key] = {
         "current": "جاري الاتصال...",
         "active_pattern": "-",
         "attempts": 0,
@@ -512,13 +566,12 @@ async def sniper_worker(user_id, phone, acc_info):
     acc_api_id, acc_api_hash = resolve_account_api(acc_info)
 
     client = TelegramClient(StringSession(session_str), acc_api_id, acc_api_hash)
-    checked_session_cache = deque(maxlen=500)
     batch_counter = 0
 
     try:
         await client.connect()
         if not await client.is_user_authorized():
-            live_logs[user_id][phone]["status"] = "الجلسة منتهية ❌"
+            live_logs[user_id][log_key]["status"] = "الجلسة منتهية ❌"
             await _safe_send(user_id, f"⚠️ الحساب `{phone}` خرج من الجلسة، يرجى إضافته من جديد.")
             return
 
@@ -529,11 +582,11 @@ async def sniper_worker(user_id, phone, acc_info):
                 f"ℹ️ الحساب `{phone}` عليه يوزر حالي `@{existing_username}`. في حال صيد يوزر جديد مع تفعيل التثبيت التلقائي سيتم استبداله."
             )
 
-        live_logs[user_id][phone]["status"] = "شغال يصيد (عشوائي على كل الأنماط) 🟢"
+        live_logs[user_id][log_key]["status"] = "شغال يصيد (حساب) 🟢"
 
         while True:
             if not is_authorized(user_id):
-                live_logs[user_id][phone]["status"] = "انتهى الاشتراك 🛑"
+                live_logs[user_id][log_key]["status"] = "انتهى الاشتراك 🛑"
                 await _safe_send(user_id, "⏰ انتهت مدة مفتاح التفعيل الخاص بك! توقف الصيد تلقائياً.")
                 break
 
@@ -546,56 +599,47 @@ async def sniper_worker(user_id, phone, acc_info):
                 if batch_counter >= max_batch:
                     batch_counter = 0
                     now_str = datetime.now().strftime("%H:%M:%S")
-                    live_logs[user_id][phone]["status"] = f"💤 في هدنة ({rest_mins:g} دقيقة)..."
-                    live_logs[user_id][phone]["history"].appendleft(f"💤 دخل هدنة {rest_mins:g}د بعد {max_batch} محاولة [{now_str}]")
+                    live_logs[user_id][log_key]["status"] = f"💤 في هدنة ({rest_mins:g} دقيقة)..."
+                    live_logs[user_id][log_key]["history"].appendleft(f"💤 دخل هدنة {rest_mins:g}د بعد {max_batch} محاولة [{now_str}]")
                     await asyncio.sleep(rest_mins * 60)
-                    live_logs[user_id][phone]["status"] = "شغال يصيد (عشوائي على كل الأنماط) 🟢"
+                    live_logs[user_id][log_key]["status"] = "شغال يصيد (حساب) 🟢"
 
             user_patterns = u_cfg.get("patterns") or [DEFAULT_PATTERN]
             pattern = random.choice(user_patterns)
             auto_claim = u_cfg.get("auto_claim", True)
+            username = pick_unique_username(user_id, pattern)
 
-            username = None
-            for _ in range(10):
-                candidate = generate_from_pattern(pattern)
-                if candidate not in checked_session_cache:
-                    username = candidate
-                    checked_session_cache.append(candidate)
-                    break
-            if not username:
-                username = generate_from_pattern(pattern)
-
-            live_logs[user_id][phone]["current"] = f"@{username}"
-            live_logs[user_id][phone]["active_pattern"] = pattern
-            live_logs[user_id][phone]["attempts"] += 1
+            live_logs[user_id][log_key]["current"] = f"@{username}"
+            live_logs[user_id][log_key]["active_pattern"] = pattern
+            live_logs[user_id][log_key]["attempts"] += 1
             batch_counter += 1
             now_str = datetime.now().strftime("%H:%M:%S")
 
             try:
-                is_avail = await client(CheckUsernameRequest(username))
+                is_avail = await client(AccountCheckUsernameRequest(username))
                 if is_avail:
                     if auto_claim:
                         current_user = await get_current_account_username(client)
                         if current_user and current_user.lower() == username.lower():
-                            live_logs[user_id][phone]["history"].appendleft(f"ℹ️ @{username} [{pattern}] (مثبت مسبقاً) [{now_str}]")
+                            live_logs[user_id][log_key]["history"].appendleft(f"ℹ️ @{username} [{pattern}] (مثبت مسبقاً) [{now_str}]")
                             await asyncio.sleep(get_sleep_duration(u_cfg))
                             continue
 
-                        await client(UpdateUsernameRequest(username))
+                        await client(AccountUpdateUsernameRequest(username))
                         db["users"][uid]["sniped_count"] = db["users"][uid].get("sniped_count", 0) + 1
                         save_data(db)
 
-                        live_logs[user_id][phone]["history"].appendleft(f"✅ @{username} [{pattern}] (تم التثبيت!) [{now_str}]")
-                        live_logs[user_id][phone]["status"] = f"صاد @{username} وتوقف لحمايته 🏆"
+                        live_logs[user_id][log_key]["history"].appendleft(f"✅ @{username} [{pattern}] (تم التثبيت!) [{now_str}]")
+                        live_logs[user_id][log_key]["status"] = f"صاد @{username} وتوقف لحمايته 🏆"
 
                         replaced_note = f"\n🔄 **تم استبدال اليوزر السابق:** `@{current_user}`" if current_user else ""
                         msg = (
-                            f"🎉 **مبروك! تم صيد وتثبيت يوزر جديد بنجاح!**\n\n"
+                            f"🎉 **مبروك! تم صيد وتثبيت يوزر جديد على الحساب!**\n\n"
                             f"🔹 **اليوزر:** @{username}\n"
                             f"🔣 **النمط المطابق:** `{pattern}`\n"
-                            f"📱 **تم التثبيت على الحساب:** `{phone}`{replaced_note}\n"
-                            f"🎯 **عدد المحاولات:** `{live_logs[user_id][phone]['attempts']}`\n\n"
-                            f"ℹ️ *تم إيقاف الصيد على هذا الرقم تلقائياً حتى لا يتم استبدال اليوزر الجديد.*"
+                            f"📱 **الحساب:** `{phone}`{replaced_note}\n"
+                            f"🎯 **عدد المحاولات:** `{live_logs[user_id][log_key]['attempts']}`\n\n"
+                            f"ℹ️ *تم إيقاف الصيد على هذا الرقم تلقائياً لحماية اليوزر.*"
                         )
                         await _safe_send(user_id, msg)
                         if user_id != OWNER_ID:
@@ -606,55 +650,54 @@ async def sniper_worker(user_id, phone, acc_info):
                             found_cache.add(username)
                             db["users"][uid]["sniped_count"] = db["users"][uid].get("sniped_count", 0) + 1
                             save_data(db)
-                            live_logs[user_id][phone]["history"].appendleft(f"🟢 @{username} [{pattern}] (متاح!) [{now_str}]")
+                            live_logs[user_id][log_key]["history"].appendleft(f"🟢 @{username} [{pattern}] (متاح!) [{now_str}]")
 
                             msg = (
                                 f"🚨 **لقطة! يوزر متاح للصيد الآن:**\n\n"
                                 f"🔹 **اليوزر المتاح:** @{username}\n"
                                 f"🔣 **النمط المطابق:** `{pattern}`\n"
-                                f"📱 **بواسطة فحص الحساب:** `{phone}`\n"
+                                f"📱 **بواسطة الحساب:** `{phone}`\n"
                                 f"⚙️ **وضع التثبيت التلقائي:** معطل (إشعار فقط)"
                             )
                             await _safe_send(user_id, msg)
                 else:
-                    live_logs[user_id][phone]["history"].appendleft(f"❌ @{username} [{pattern}] (مأخوذ) [{now_str}]")
+                    live_logs[user_id][log_key]["history"].appendleft(f"❌ @{username} [{pattern}] (مأخوذ) [{now_str}]")
 
             except FloodWaitError as e:
-                live_logs[user_id][phone]["history"].appendleft(f"⏳ حظر مؤقت {e.seconds}ث [{now_str}]")
+                live_logs[user_id][log_key]["history"].appendleft(f"⏳ حظر مؤقت {e.seconds}ث [{now_str}]")
                 if e.seconds > 300:
                     hours_left = round(e.seconds / 3600, 1)
-                    live_logs[user_id][phone]["status"] = f"متوقف بسبب حظر طويل ({hours_left} س) 🛑"
-                    active_tasks.get(user_id, {}).pop(phone, None)
+                    live_logs[user_id][log_key]["status"] = f"متوقف لحظر طويل ({hours_left} س) 🛑"
+                    active_tasks.get(user_id, {}).pop(log_key, None)
                     await _safe_send(
                         user_id,
-                        f"🛑 **تم إيقاف الحساب `{phone}` تلقائياً** لأن تليجرام فرض عليه حظر `FloodWait` طويل (`{e.seconds}` ثانية ≈ `{hours_left}` ساعة).\n"
-                        f"💡 جرّب حساباً آخر أو أرح هذا الرقم."
+                        f"🛑 **تم إيقاف الحساب `{phone}` تلقائياً** لحظر `FloodWait` طويل (`{e.seconds}` ثانية ≈ `{hours_left}` ساعة)."
                     )
                     break
 
-                live_logs[user_id][phone]["status"] = f"استراحة FloodWait ({e.seconds} ث) ⏳"
+                live_logs[user_id][log_key]["status"] = f"استراحة FloodWait ({e.seconds} ث) ⏳"
                 await asyncio.sleep(e.seconds + 2)
-                live_logs[user_id][phone]["status"] = "شغال يصيد (عشوائي على كل الأنماط) 🟢"
+                live_logs[user_id][log_key]["status"] = "شغال يصيد (حساب) 🟢"
             except UsernamePurchaseAvailableError:
-                live_logs[user_id][phone]["history"].appendleft(f"💎 @{username} [{pattern}] (مزاد Fragment) [{now_str}]")
+                live_logs[user_id][log_key]["history"].appendleft(f"💎 @{username} [{pattern}] (مزاد Fragment) [{now_str}]")
             except UsernameOccupiedError:
-                live_logs[user_id][phone]["history"].appendleft(f"❌ @{username} [{pattern}] (مأخوذ) [{now_str}]")
+                live_logs[user_id][log_key]["history"].appendleft(f"❌ @{username} [{pattern}] (مأخوذ) [{now_str}]")
             except UsernameInvalidError:
-                live_logs[user_id][phone]["history"].appendleft(f"🚫 @{username} [{pattern}] (محظور من تليجرام) [{now_str}]")
+                live_logs[user_id][log_key]["history"].appendleft(f"🚫 @{username} [{pattern}] (محظور) [{now_str}]")
             except RPCError as e:
                 err_name = e.__class__.__name__
                 if "Purchase" in err_name or "FRAGMENT" in str(e).upper():
-                    live_logs[user_id][phone]["history"].appendleft(f"💎 @{username} [{pattern}] (مزاد Fragment) [{now_str}]")
+                    live_logs[user_id][log_key]["history"].appendleft(f"💎 @{username} [{pattern}] (مزاد Fragment) [{now_str}]")
                 else:
-                    live_logs[user_id][phone]["history"].appendleft(f"❌ @{username} [{pattern}] (مرفوض) [{now_str}]")
+                    live_logs[user_id][log_key]["history"].appendleft(f"❌ @{username} [{pattern}] (مرفوض) [{now_str}]")
             except (ConnectionError, OSError):
-                live_logs[user_id][phone]["status"] = "إعادة اتصال بالسيرفر 🔄"
+                live_logs[user_id][log_key]["status"] = "إعادة اتصال بالسيرفر 🔄"
                 await asyncio.sleep(3)
                 try:
                     await client.connect()
                 except Exception:
                     pass
-                live_logs[user_id][phone]["status"] = "شغال يصيد (عشوائي على كل الأنماط) 🟢"
+                live_logs[user_id][log_key]["status"] = "شغال يصيد (حساب) 🟢"
             except Exception:
                 await asyncio.sleep(2)
 
@@ -662,27 +705,214 @@ async def sniper_worker(user_id, phone, acc_info):
             await asyncio.sleep(get_sleep_duration(db["users"][uid]))
 
     except asyncio.CancelledError:
-        if user_id in live_logs and phone in live_logs[user_id]:
-            live_logs[user_id][phone]["status"] = "متوقف 🛑"
+        if user_id in live_logs and log_key in live_logs[user_id]:
+            live_logs[user_id][log_key]["status"] = "متوقف 🛑"
     except Exception:
-        if user_id in live_logs and phone in live_logs[user_id]:
-            live_logs[user_id][phone]["status"] = "توقف غير متوقع ⚠️"
+        if user_id in live_logs and log_key in live_logs[user_id]:
+            live_logs[user_id][log_key]["status"] = "توقف غير متوقع ⚠️"
     finally:
         await _safe_disconnect(client)
 
 
-def stop_user_tasks(user_id, specific_phone=None):
+# ================= محرك الصيد على القنوات (متوازي بدون تكرار) =================
+async def channel_sniper_worker(user_id, phone, acc_info, ch_id, ch_info):
+    uid = str(user_id)
+    ensure_user(user_id)
+
+    if user_id not in live_logs:
+        live_logs[user_id] = {}
+
+    ch_title = ch_info.get("title") or ch_info.get("ref") or ch_id
+    ch_ref = ch_info.get("ref")
+    log_key = f"📢 {ch_title}"
+
+    live_logs[user_id][log_key] = {
+        "current": "جاري ربط القناة...",
+        "active_pattern": "-",
+        "attempts": 0,
+        "status": f"يربط القناة عبر {phone} 🔄",
+        "history": deque(maxlen=6)
+    }
+
+    session_str = acc_info.get("session", "") if isinstance(acc_info, dict) else str(acc_info)
+    acc_api_id, acc_api_hash = resolve_account_api(acc_info)
+
+    client = TelegramClient(StringSession(session_str), acc_api_id, acc_api_hash)
+    batch_counter = 0
+
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            live_logs[user_id][log_key]["status"] = "جلسة الحساب منتهية ❌"
+            await _safe_send(user_id, f"⚠️ تعذر تشغيل القناة `{ch_title}` لأن جلسة الحساب `{phone}` منتهية.")
+            return
+
+        target_ref = int(ch_ref) if str(ch_ref).lstrip("-").isdigit() else ch_ref
+        entity = await client.get_entity(target_ref)
+        if not isinstance(entity, Channel):
+            live_logs[user_id][log_key]["status"] = "ليست قناة صالحة ❌"
+            await _safe_send(user_id, f"⚠️ `{ch_title}` ليست قناة صالحة للصيد.")
+            return
+
+        input_channel = await client.get_input_entity(entity)
+        live_logs[user_id][log_key]["status"] = f"شغال يصيد على القناة ({phone}) 🟢"
+
+        while True:
+            if not is_authorized(user_id):
+                live_logs[user_id][log_key]["status"] = "انتهى الاشتراك 🛑"
+                break
+
+            ensure_user(user_id)
+            u_cfg = db["users"][uid]
+
+            if u_cfg.get("cooldown_enabled", False):
+                max_batch = u_cfg.get("cooldown_attempts", 20)
+                rest_mins = u_cfg.get("cooldown_minutes", 5.0)
+                if batch_counter >= max_batch:
+                    batch_counter = 0
+                    now_str = datetime.now().strftime("%H:%M:%S")
+                    live_logs[user_id][log_key]["status"] = f"💤 في هدنة ({rest_mins:g} د)..."
+                    live_logs[user_id][log_key]["history"].appendleft(f"💤 هدنة {rest_mins:g}د بعد {max_batch} محاولة [{now_str}]")
+                    await asyncio.sleep(rest_mins * 60)
+                    live_logs[user_id][log_key]["status"] = f"شغال يصيد على القناة ({phone}) 🟢"
+
+            user_patterns = u_cfg.get("patterns") or [DEFAULT_PATTERN]
+            pattern = random.choice(user_patterns)
+            auto_claim = u_cfg.get("auto_claim", True)
+
+            # يختار يوزر عشوائي غير مجرب في أي قناة أخرى
+            username = pick_unique_username(user_id, pattern)
+
+            live_logs[user_id][log_key]["current"] = f"@{username}"
+            live_logs[user_id][log_key]["active_pattern"] = pattern
+            live_logs[user_id][log_key]["attempts"] += 1
+            batch_counter += 1
+            now_str = datetime.now().strftime("%H:%M:%S")
+
+            try:
+                is_avail = await client(ChannelCheckUsernameRequest(channel=input_channel, username=username))
+                if is_avail:
+                    if auto_claim:
+                        await client(ChannelUpdateUsernameRequest(channel=input_channel, username=username))
+                        db["users"][uid]["sniped_count"] = db["users"][uid].get("sniped_count", 0) + 1
+
+                        if ch_id in db["users"][uid]["channels"]:
+                            db["users"][uid]["channels"][ch_id]["ref"] = f"@{username}"
+                            db["users"][uid]["channels"][ch_id]["selected"] = False
+                        save_data(db)
+
+                        live_logs[user_id][log_key]["history"].appendleft(f"✅ @{username} [{pattern}] (تم تثبيته بالقناة!) [{now_str}]")
+                        live_logs[user_id][log_key]["status"] = f"صاد @{username} وتوقفت القناة 🏆"
+
+                        msg = (
+                            f"🎉 **مبروك! تم صيد وتثبيت يوزر على القناة بنجاح!**\n\n"
+                            f"📢 **القناة:** `{ch_title}`\n"
+                            f"🔹 **اليوزر الجديد:** @{username}\n"
+                            f"🔣 **النمط المطابق:** `{pattern}`\n"
+                            f"📱 **عبر الحساب:** `{phone}`\n"
+                            f"🎯 **عدد المحاولات:** `{live_logs[user_id][log_key]['attempts']}`\n\n"
+                            f"ℹ️ *تم إيقاف الصيد على هذه القناة تلقائياً لحماية اليوزر، وتستمر باقي القنوات في الصيد.*"
+                        )
+                        await _safe_send(user_id, msg)
+                        if user_id != OWNER_ID:
+                            await _safe_send(OWNER_ID, f"🔔 المستخدم `{user_id}` صاد اليوزر @{username} على القناة `{ch_title}` بالنمط `{pattern}`!")
+                        break
+                    else:
+                        if username not in found_cache:
+                            found_cache.add(username)
+                            db["users"][uid]["sniped_count"] = db["users"][uid].get("sniped_count", 0) + 1
+                            save_data(db)
+                            live_logs[user_id][log_key]["history"].appendleft(f"🟢 @{username} [{pattern}] (متاح!) [{now_str}]")
+
+                            msg = (
+                                f"🚨 **لقطة! يوزر متاح للصيد الآن:**\n\n"
+                                f"🔹 **اليوزر المتاح:** @{username}\n"
+                                f"🔣 **النمط المطابق:** `{pattern}`\n"
+                                f"📢 **بواسطة فحص القناة:** `{ch_title}`\n"
+                                f"⚙️ **وضع التثبيت التلقائي:** معطل (إشعار فقط)"
+                            )
+                            await _safe_send(user_id, msg)
+                else:
+                    live_logs[user_id][log_key]["history"].appendleft(f"❌ @{username} [{pattern}] (مأخوذ) [{now_str}]")
+
+            except ChannelsAdminPublicTooMuchError:
+                live_logs[user_id][log_key]["status"] = "وصلت للحد الأقصى للقنوات العامة ❌"
+                await _safe_send(
+                    user_id,
+                    f"⚠️ الحساب `{phone}` وصل للحد الأقصى لعدد القنوات العامة المسموحة في تليجرام؛ تعذر تعيين يوزر عام للقناة `{ch_title}`."
+                )
+                break
+            except ChatAdminRequiredError:
+                live_logs[user_id][log_key]["status"] = "الحساب ليس مالك القناة ❌"
+                await _safe_send(
+                    user_id,
+                    f"⚠️ الحساب `{phone}` لا يملك صلاحية تغيير يوزر القناة `{ch_title}` (يجب أن يكون منشئ القناة)."
+                )
+                break
+            except FloodWaitError as e:
+                live_logs[user_id][log_key]["history"].appendleft(f"⏳ حظر مؤقت {e.seconds}ث [{now_str}]")
+                if e.seconds > 300:
+                    hours_left = round(e.seconds / 3600, 1)
+                    live_logs[user_id][log_key]["status"] = f"متوقف لحظر طويل ({hours_left} س) 🛑"
+                    active_tasks.get(user_id, {}).pop(log_key, None)
+                    await _safe_send(
+                        user_id,
+                        f"🛑 **تم إيقاف القناة `{ch_title}` تلقائياً** لحظر `FloodWait` طويل (`{e.seconds}` ثانية ≈ `{hours_left}` ساعة)."
+                    )
+                    break
+
+                live_logs[user_id][log_key]["status"] = f"استراحة FloodWait ({e.seconds} ث) ⏳"
+                await asyncio.sleep(e.seconds + 2)
+                live_logs[user_id][log_key]["status"] = f"شغال يصيد على القناة ({phone}) 🟢"
+            except UsernamePurchaseAvailableError:
+                live_logs[user_id][log_key]["history"].appendleft(f"💎 @{username} [{pattern}] (مزاد Fragment) [{now_str}]")
+            except UsernameOccupiedError:
+                live_logs[user_id][log_key]["history"].appendleft(f"❌ @{username} [{pattern}] (مأخوذ) [{now_str}]")
+            except UsernameInvalidError:
+                live_logs[user_id][log_key]["history"].appendleft(f"🚫 @{username} [{pattern}] (محظور) [{now_str}]")
+            except RPCError as e:
+                err_name = e.__class__.__name__
+                if "Purchase" in err_name or "FRAGMENT" in str(e).upper():
+                    live_logs[user_id][log_key]["history"].appendleft(f"💎 @{username} [{pattern}] (مزاد Fragment) [{now_str}]")
+                else:
+                    live_logs[user_id][log_key]["history"].appendleft(f"❌ @{username} [{pattern}] (مرفوض) [{now_str}]")
+            except (ConnectionError, OSError):
+                live_logs[user_id][log_key]["status"] = "إعادة اتصال بالسيرفر 🔄"
+                await asyncio.sleep(3)
+                try:
+                    await client.connect()
+                except Exception:
+                    pass
+                live_logs[user_id][log_key]["status"] = f"شغال يصيد على القناة ({phone}) 🟢"
+            except Exception:
+                await asyncio.sleep(2)
+
+            ensure_user(user_id)
+            await asyncio.sleep(get_sleep_duration(db["users"][uid]))
+
+    except asyncio.CancelledError:
+        if user_id in live_logs and log_key in live_logs[user_id]:
+            live_logs[user_id][log_key]["status"] = "متوقف 🛑"
+    except Exception as e:
+        if user_id in live_logs and log_key in live_logs[user_id]:
+            live_logs[user_id][log_key]["status"] = "تعذر الوصول للقناة ⚠️"
+        await _safe_send(user_id, f"⚠️ تعذر تشغيل الصيد على القناة `{ch_title}`:\n`{e}`")
+    finally:
+        await _safe_disconnect(client)
+
+
+def stop_user_tasks(user_id, specific_key=None):
     if user_id not in active_tasks:
         return 0
     stopped = 0
-    phones = [specific_phone] if specific_phone else list(active_tasks[user_id].keys())
-    for ph in phones:
-        task = active_tasks[user_id].pop(ph, None)
+    keys = [specific_key] if specific_key else list(active_tasks[user_id].keys())
+    for k in keys:
+        task = active_tasks[user_id].pop(k, None)
         if task and not task.done():
             task.cancel()
             stopped += 1
-        if user_id in live_logs and ph in live_logs[user_id]:
-            live_logs[user_id][ph]["status"] = "متوقف 🛑"
+        if user_id in live_logs and k in live_logs[user_id]:
+            live_logs[user_id][k]["status"] = "متوقف 🛑"
     return stopped
 
 
@@ -842,8 +1072,10 @@ def get_main_menu(user_id):
     patterns_list = u_data.get("patterns") or [DEFAULT_PATTERN]
     patterns_preview = " | ".join(patterns_list[:3]) + (" ..." if len(patterns_list) > 3 else "")
     accounts_dict = u_data.get("accounts", {})
+    channels_dict = u_data.get("channels", {})
     acc_count = len(accounts_dict)
-    custom_api_count = sum(1 for v in accounts_dict.values() if has_custom_api(v))
+    ch_count = len(channels_dict)
+    ch_selected = sum(1 for c in channels_dict.values() if c.get("selected", True))
     running_count = len([t for t in active_tasks.get(user_id, {}).values() if not t.done()])
 
     if user_id == OWNER_ID:
@@ -857,8 +1089,8 @@ def get_main_menu(user_id):
         f"👤 **معرفك:** `{user_id}`\n"
         f"⏳ **صلاحية الاشتراك:** `{exp_text}`\n"
         f"🏆 **اليوزرات المصيدة:** `{u_data.get('sniped_count', 0)}`\n"
-        f"📱 **الأرقام المضافة:** `{acc_count}` (يعمل: `{running_count}`)\n"
-        f"🔑 **أرقام بـ API خاص:** `{custom_api_count}/{acc_count}`\n"
+        f"📱 **الأرقام:** `{acc_count}` | 📢 **القنوات:** `{ch_count}` (محدد: `{ch_selected}`)\n"
+        f"⚡ **العمليات النشطة الآن:** `{running_count}`\n"
         f"🔣 **الأنماط ({len(patterns_list)}) [عشوائي]:** `{patterns_preview}`\n"
         f"⏱️ **الفاصل بين التجارب:** {format_delay_label(u_data)}\n"
         f"💤 **نظام الهدنة:** {format_cooldown_label(u_data)}\n"
@@ -866,18 +1098,52 @@ def get_main_menu(user_id):
     )
 
     buttons = [
-        [Button.inline("🚀 بدء الصيد", b"start_snipe_menu"), Button.inline("🛑 إيقاف الصيد", b"stop_snipe")],
-        [Button.inline("📡 Live Check (فحص حي)", b"live_check")],
+        [Button.inline("🚀 صيد على الحسابات", b"start_snipe_menu"), Button.inline("📢 صيد على القنوات", b"start_channels_menu")],
+        [Button.inline("🛑 إيقاف كل الصيد", b"stop_snipe"), Button.inline("📡 Live Check", b"live_check")],
         [Button.inline("🔣 الأنماط (متعدد)", b"set_pattern"), Button.inline("⏱️ الفاصل الزمني", b"delay_menu")],
         [Button.inline("💤 الهدنة (الاستراحة)", b"cooldown_menu"), Button.inline("⚙️ التثبيت التلقائي", b"toggle_claim")],
-        [Button.inline("📲 تسجيل رقم جديد", b"add_account"), Button.inline("🔑 API الحساب", b"account_api_menu")],
-        [Button.inline("📱 إدارة أرقامي", b"manage_accounts")]
+        [Button.inline("📲 تسجيل رقم", b"add_account"), Button.inline("🔑 API الحساب", b"account_api_menu")],
+        [Button.inline("📱 إدارة أرقامي", b"manage_accounts"), Button.inline("📢 إدارة القنوات", b"channels_menu")]
     ]
 
     if user_id == OWNER_ID:
         buttons.append([Button.inline("👑 لوحة تحكم الأونر (المفاتيح والمستخدمين)", b"owner_panel")])
 
     return text, buttons
+
+
+def get_channels_menu(user_id):
+    uid = str(user_id)
+    ensure_user(user_id)
+    channels = db["users"][uid].get("channels", {})
+
+    lines = [
+        "📢 **إدارة وتحديد قنوات الصيد**\n",
+        "• أضف قنواتك العامة (التي أنشأتها بحسابك)، ثم اختر القنوات اللي عاوز تفعل الصيد عليها (`✅` / `⬜`) واضغط **✅ تم (بدء الصيد على المحدد)**.\n",
+        "• البوت يجرب عشوائياً على كل القنوات المحددة في نفس الوقت بدون تكرار نفس اليوزر بين القنوات.\n"
+    ]
+
+    buttons = [
+        [Button.inline("➕ إضافة قناة جديدة", b"add_channel")]
+    ]
+
+    if channels:
+        lines.append("**قنواتك المضافة (اضغط للتحديد أو الإلغاء):**")
+        for ch_id, info in channels.items():
+            is_sel = info.get("selected", True)
+            mark = "✅" if is_sel else "⬜"
+            title = info.get("title") or info.get("ref")
+            lines.append(f"{mark} `{title}` (`{info.get('ref')}`)")
+            buttons.append([
+                Button.inline(f"{mark} {title[:22]}", f"tog_ch:{ch_id}".encode()),
+                Button.inline("🗑️ حذف", f"del_ch:{ch_id}".encode())
+            ])
+        buttons.append([Button.inline("✅ تم (بدء الصيد على القنوات المحددة)", b"start_channels_menu")])
+    else:
+        lines.append("⚠️ *لا توجد قنوات مضافة بعد. اضغط على (➕ إضافة قناة جديدة).*")
+
+    buttons.append([Button.inline("🔙 رجوع للقائمة الرئيسية", b"main_menu")])
+    return "\n".join(lines), buttons
 
 
 def get_account_api_menu(user_id):
@@ -916,7 +1182,7 @@ def get_cooldown_menu(user_id):
         f"▪️ **الحالة:** {format_cooldown_label(u_data)}\n"
         f"▪️ **عدد المحاولات قبل الراحة:** `{atts}` محاولة\n"
         f"▪️ **مدة الراحة:** `{mins:g}` دقيقة\n\n"
-        "💡 *فائدة الهدنة:* تريح الحساب تلقائياً بعد كل عدد محدد من المحاولات لتجنب الحظر المؤقت `FloodWait`."
+        "💡 *فائدة الهدنة:* تريح الحساب والقنوات تلقائياً بعد كل عدد محدد من المحاولات لتجنب الحظر المؤقت `FloodWait`."
     )
 
     buttons = [
@@ -988,12 +1254,12 @@ def get_live_check_view(user_id):
         text = (
             "📡 **شاشة الفحص المباشر (Live Check)**\n\n"
             "⚠️ لا توجد أي عمليات صيد نشطة أو سابقة حتى الآن.\n"
-            "اضغط على **بدء الصيد** من القائمة الرئيسية لتشغيل الحسابات."
+            "اضغط على **صيد على الحسابات** أو **صيد على القنوات** من القائمة الرئيسية."
         )
     else:
         lines = ["📡 **شاشة الفحص المباشر (Live Check)**\n"]
-        for phone, info in logs.items():
-            lines.append(f"📱 **الحساب:** `{phone}`")
+        for target_label, info in logs.items():
+            lines.append(f"**{target_label}**")
             lines.append(f"▪️ **الحالة:** {info['status']}")
             lines.append(f"▪️ **النمط العشوائي المختار:** `{info.get('active_pattern', '-')}`")
             lines.append(f"▪️ **يجرب الآن:** `{info['current']}` (محاولة رقم `{info['attempts']}`)")
@@ -1008,7 +1274,7 @@ def get_live_check_view(user_id):
 
     buttons = [
         [Button.inline("🔄 تحديث الآن (Live Refresh)", b"live_check")],
-        [Button.inline("🛑 إيقاف الصيد فوراً", b"stop_snipe")],
+        [Button.inline("🛑 إيقاف كل الصيد فوراً", b"stop_snipe")],
         [Button.inline("🔙 رجوع للقائمة الرئيسية", b"main_menu")]
     ]
     return text, buttons
@@ -1065,7 +1331,41 @@ async def message_handler(event):
 
     state = state_info.get("state")
 
-    if state == "awaiting_acc_api_id":
+    if state == "awaiting_channel_input":
+        raw_lines = [ln.strip() for ln in re.split(r"[\n,،]+", event.text or "") if ln.strip()]
+        if not raw_lines:
+            await event.respond("❌ أرسل يوزر القناة (مثل `@mychannel`) أو رابطها أو الـ ID الخاص بها:")
+            return
+
+        ensure_user(user_id)
+        uid = str(user_id)
+        added_names = []
+
+        for item in raw_lines:
+            parsed_ref = parse_channel_identifier(item)
+            if not parsed_ref:
+                continue
+            ch_id = "ch_" + "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
+            db["users"][uid]["channels"][ch_id] = {
+                "ref": str(parsed_ref),
+                "title": str(parsed_ref),
+                "selected": True
+            }
+            added_names.append(str(parsed_ref))
+
+        if not added_names:
+            await event.respond("❌ لم أتمكن من قراءة رابط أو يوزر قناة صحيح. أرسل مثل `@channel_name` أو `https://t.me/channel_name`:")
+            return
+
+        save_data(db)
+        user_states.pop(user_id, None)
+        text, buttons = get_channels_menu(user_id)
+        await event.respond(
+            f"✅ **تمت إضافة القناة بنجاح:** `{' ، '.join(added_names)}`\n\n{text}",
+            buttons=buttons
+        )
+
+    elif state == "awaiting_acc_api_id":
         raw_id = re.sub(r"\D", "", (event.text or "").strip())
         if not raw_id:
             await event.respond("❌ أرسل رقم `api_id` صحيح (أرقام فقط):")
@@ -1351,6 +1651,131 @@ async def callback_handler(event):
             text, buttons = get_main_menu(user_id)
             await event.edit(text, buttons=buttons)
 
+        # ---- إدارة القنوات ----
+        elif data == "channels_menu":
+            user_states.pop(user_id, None)
+            text, buttons = get_channels_menu(user_id)
+            await event.edit(text, buttons=buttons)
+
+        elif data == "add_channel":
+            user_states[user_id] = {"state": "awaiting_channel_input"}
+            await event.edit(
+                "➕ **إضافة قناة جديدة للصيد**\n\n"
+                "أرسل الآن **يوزر القناة** (مثل `@my_channel`) أو **رابطها** (`https://t.me/my_channel`) أو الـ **ID** الخاص بها:\n"
+                "*(ملاحظة: يجب أن يكون الحساب المضاف في البوت هو منشئ القناة، وأن تكون القناة عامة)*",
+                buttons=[[Button.inline("❌ إلغاء", b"channels_menu")]]
+            )
+
+        elif data.startswith("tog_ch:"):
+            ch_id = data.split(":", 1)[1]
+            channels = db["users"][uid].get("channels", {})
+            if ch_id in channels:
+                channels[ch_id]["selected"] = not channels[ch_id].get("selected", True)
+                save_data(db)
+            text, buttons = get_channels_menu(user_id)
+            await event.edit(text, buttons=buttons)
+
+        elif data.startswith("del_ch:"):
+            ch_id = data.split(":", 1)[1]
+            channels = db["users"][uid].get("channels", {})
+            removed = channels.pop(ch_id, None)
+            if removed:
+                stop_user_tasks(user_id, specific_key=f"📢 {removed.get('title')}")
+                save_data(db)
+                await event.answer("🗑️ تم حذف القناة.", alert=True)
+            text, buttons = get_channels_menu(user_id)
+            await event.edit(text, buttons=buttons)
+
+        elif data == "start_channels_menu":
+            accounts = db["users"][uid].get("accounts", {})
+            channels = db["users"][uid].get("channels", {})
+            if not accounts:
+                await event.answer("⚠️ أضف حساباً واحداً على الأقل أولاً لتنفيذ الفحص عبره!", alert=True)
+                return
+            if not channels:
+                await event.answer("⚠️ أضف قناة واحدة على الأقل أولاً من (📢 إدارة القنوات)!", alert=True)
+                return
+
+            selected_chs = {cid: cinfo for cid, cinfo in channels.items() if cinfo.get("selected", True)}
+            if not selected_chs:
+                await event.answer("⚠️ حدد قناة واحدة على الأقل (✅) قبل الضغط على تم!", alert=True)
+                return
+
+            buttons = []
+            for ch_id, cinfo in channels.items():
+                mark = "✅" if cinfo.get("selected", True) else "⬜"
+                buttons.append([Button.inline(f"{mark} {cinfo.get('title')}", f"tog_ch_run:{ch_id}".encode())])
+
+            for ph in accounts.keys():
+                buttons.append([Button.inline(f"✅ تم — ابدأ الصيد بالحساب: {ph}", f"run_ch_snipe:{ph}".encode())])
+
+            buttons.append([Button.inline("➕ إضافة قناة أخرى", b"add_channel")])
+            buttons.append([Button.inline("🔙 رجوع للقائمة الرئيسية", b"main_menu")])
+
+            await event.edit(
+                f"📢 **تأكيد القنوات المختارة للصيد ({len(selected_chs)} من {len(channels)}):**\n\n"
+                "اضغط على أي قناة لتفعيلها `✅` أو إلغاء تحديدها `⬜`، ثم اضغط **✅ تم** مع الحساب الذي سيفحص القنوات في نفس الوقت:",
+                buttons=buttons
+            )
+
+        elif data.startswith("tog_ch_run:"):
+            ch_id = data.split(":", 1)[1]
+            channels = db["users"][uid].get("channels", {})
+            if ch_id in channels:
+                channels[ch_id]["selected"] = not channels[ch_id].get("selected", True)
+                save_data(db)
+
+            accounts = db["users"][uid].get("accounts", {})
+            selected_chs = {cid: cinfo for cid, cinfo in channels.items() if cinfo.get("selected", True)}
+
+            buttons = []
+            for cid, cinfo in channels.items():
+                mark = "✅" if cinfo.get("selected", True) else "⬜"
+                buttons.append([Button.inline(f"{mark} {cinfo.get('title')}", f"tog_ch_run:{cid}".encode())])
+
+            for ph in accounts.keys():
+                buttons.append([Button.inline(f"✅ تم — ابدأ الصيد بالحساب: {ph}", f"run_ch_snipe:{ph}".encode())])
+
+            buttons.append([Button.inline("➕ إضافة قناة أخرى", b"add_channel")])
+            buttons.append([Button.inline("🔙 رجوع للقائمة الرئيسية", b"main_menu")])
+
+            await event.edit(
+                f"📢 **تأكيد القنوات المختارة للصيد ({len(selected_chs)} من {len(channels)}):**\n\n"
+                "اضغط على أي قناة لتفعيلها `✅` أو إلغاء تحديدها `⬜`، ثم اضغط **✅ تم** مع الحساب الذي سيفحص القنوات في نفس الوقت:",
+                buttons=buttons
+            )
+
+        elif data.startswith("run_ch_snipe:"):
+            phone = data.split(":", 1)[1]
+            accounts = db["users"][uid].get("accounts", {})
+            channels = db["users"][uid].get("channels", {})
+            if phone not in accounts:
+                await event.answer("⚠️ الحساب غير موجود!", alert=True)
+                return
+
+            selected_chs = {cid: cinfo for cid, cinfo in channels.items() if cinfo.get("selected", True)}
+            if not selected_chs:
+                await event.answer("⚠️ حدد قناة واحدة على الأقل (✅) أولاً!", alert=True)
+                return
+
+            if user_id not in active_tasks:
+                active_tasks[user_id] = {}
+
+            acc_info = accounts[phone]
+            started = 0
+            for ch_id, ch_info in selected_chs.items():
+                task_key = f"📢 {ch_info.get('title') or ch_info.get('ref') or ch_id}"
+                stop_user_tasks(user_id, specific_key=task_key)
+                active_tasks[user_id][task_key] = asyncio.create_task(
+                    channel_sniper_worker(user_id, phone, acc_info, ch_id, ch_info)
+                )
+                started += 1
+
+            await event.answer(f"🚀 بدأ الصيد العشوائي على {started} قناة في نفس الوقت!", alert=True)
+            text, buttons = get_live_check_view(user_id)
+            await event.edit(text, buttons=buttons)
+
+        # ---- API الحساب ----
         elif data == "account_api_menu":
             user_states.pop(user_id, None)
             text, buttons = get_account_api_menu(user_id)
@@ -1382,6 +1807,7 @@ async def callback_handler(event):
                 buttons=[[Button.inline("❌ إلغاء", b"account_api_menu")]]
             )
 
+        # ---- لوحة الكود ----
         elif data.startswith("otp_d:"):
             st = user_states.get(user_id)
             if not st or st.get("state") != "awaiting_code":
@@ -1591,7 +2017,7 @@ async def callback_handler(event):
 
         elif data.startswith("del_acc:"):
             ph = data.split(":", 1)[1]
-            stop_user_tasks(user_id, specific_phone=ph)
+            stop_user_tasks(user_id, specific_key=f"📱 {ph}")
             db["users"][uid]["accounts"].pop(ph, None)
             save_data(db)
             await event.answer(f"تم حذف الرقم {ph}", alert=True)
@@ -1601,11 +2027,12 @@ async def callback_handler(event):
         elif data == "start_snipe_menu":
             accounts = db["users"][uid].get("accounts", {})
             if not accounts:
-                await event.answer("⚠️ أضف رقماً واحداً على الأقل أولاً من زر (📲 تسجيل رقم جديد)!", alert=True)
+                await event.answer("⚠️ أضف رقماً واحداً على الأقل أولاً من زر (📲 تسجيل رقم)!", alert=True)
                 return
             buttons = [[Button.inline("🔥 اختيار الكل (تشغيل جميع الأرقام معاً)", b"run_snipe:ALL")]]
             for ph, info in accounts.items():
-                is_run = user_id in active_tasks and ph in active_tasks[user_id] and not active_tasks[user_id][ph].done()
+                log_key = f"📱 {ph}"
+                is_run = user_id in active_tasks and log_key in active_tasks[user_id] and not active_tasks[user_id][log_key].done()
                 status_icon = "🟢 شغال" if is_run else "⚪ متوقف"
                 api_icon = "🔑" if has_custom_api(info) else "⚙️"
                 buttons.append([Button.inline(f"{api_icon} {ph} ({status_icon})", f"run_snipe:{ph}".encode())])
@@ -1629,9 +2056,10 @@ async def callback_handler(event):
             started = 0
             for ph in targets:
                 if ph in accounts:
-                    stop_user_tasks(user_id, specific_phone=ph)
+                    log_key = f"📱 {ph}"
+                    stop_user_tasks(user_id, specific_key=log_key)
                     acc_info = accounts[ph]
-                    active_tasks[user_id][ph] = asyncio.create_task(sniper_worker(user_id, ph, acc_info))
+                    active_tasks[user_id][log_key] = asyncio.create_task(sniper_worker(user_id, ph, acc_info))
                     started += 1
 
             await event.answer(f"🚀 بدأ الصيد على {started} حساب!", alert=True)
@@ -1640,7 +2068,7 @@ async def callback_handler(event):
 
         elif data == "stop_snipe":
             stopped = stop_user_tasks(user_id)
-            await event.answer(f"🛑 تم إيقاف {stopped} حساب بنجاح.", alert=True)
+            await event.answer(f"🛑 تم إيقاف {stopped} عملية صيد بنجاح.", alert=True)
             text, buttons = get_main_menu(user_id)
             await event.edit(text, buttons=buttons)
 
@@ -1686,7 +2114,8 @@ async def callback_handler(event):
                 status = "الأونر 👑" if int(u_str) == OWNER_ID else (f"نشط ({rem:.1f} س) 🟢" if rem > 0 else "منتهي 🔴")
                 sniped = u_info.get("sniped_count", 0)
                 accs = len(u_info.get("accounts", {}))
-                lines.append(f"👤 **ID:** `{u_str}`\n   • الحالة: {status}\n   • صاد: `{sniped}` يوزر | الأرقام: `{accs}`")
+                chs = len(u_info.get("channels", {}))
+                lines.append(f"👤 **ID:** `{u_str}`\n   • الحالة: {status}\n   • صاد: `{sniped}` | أرقام: `{accs}` | قنوات: `{chs}`")
 
             buttons = [
                 [Button.inline("🚫 سحب التفعيل من مستخدم", b"owner_revoke")],
