@@ -9,6 +9,9 @@ from datetime import datetime
 from collections import deque
 from urllib import request as url_request
 
+import requests
+from user_agent import generate_user_agent
+
 from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
 from telethon.errors import (
@@ -26,8 +29,14 @@ from telethon.errors import (
     ChatAdminRequiredError,
     RPCError
 )
-from telethon.tl.functions.account import CheckUsernameRequest as AccountCheckUsernameRequest, UpdateUsernameRequest as AccountUpdateUsernameRequest
-from telethon.tl.functions.channels import CheckUsernameRequest as ChannelCheckUsernameRequest, UpdateUsernameRequest as ChannelUpdateUsernameRequest
+from telethon.tl.functions.account import (
+    CheckUsernameRequest as AccountCheckUsernameRequest,
+    UpdateUsernameRequest as AccountUpdateUsernameRequest
+)
+from telethon.tl.functions.channels import (
+    CheckUsernameRequest as ChannelCheckUsernameRequest,
+    UpdateUsernameRequest as ChannelUpdateUsernameRequest
+)
 from telethon.tl.functions.auth import ResendCodeRequest
 from telethon.tl.functions.users import GetUsersRequest
 from telethon.tl.types import InputUserSelf, Channel
@@ -48,8 +57,16 @@ DEFAULT_PATTERN = "حرف1_رقم1_حرف1"
 DEFAULT_DELAY_MODE = "random"
 DEFAULT_FIXED_DELAY = 3.0
 
+# إعدادات فلتر Fragment (الافتراضية)
+DEFAULT_FRAGMENT_ENABLED = True
+DEFAULT_FRAGMENT_HASH = os.getenv("FRAGMENT_HASH", "227443505f25fcccd9").strip()
+FRAGMENT_COOKIES = {
+    "stel_ssid": os.getenv("FRAGMENT_STEL_SSID", "da62745ef7a769fb4d_1510026423265317690").strip(),
+    "stel_dt": os.getenv("FRAGMENT_STEL_DT", "-180").strip(),
+}
 
-# ================= دوال مساعدة للأنماط والفاصل والهدنة =================
+
+# ================= دوال مساعدة للأنماط والفاصل والهدنة وFragment =================
 def parse_patterns_input(raw_text):
     if not raw_text:
         return []
@@ -120,6 +137,9 @@ def normalize_user_record(user_obj, user_id):
     except (ValueError, TypeError):
         cooldown_minutes = 5.0
 
+    fragment_enabled = bool(user_obj.get("fragment_enabled", DEFAULT_FRAGMENT_ENABLED))
+    fragment_hash = str(user_obj.get("fragment_hash") or DEFAULT_FRAGMENT_HASH).strip() or DEFAULT_FRAGMENT_HASH
+
     raw_accounts = user_obj.get("accounts")
     clean_accounts = {}
     if isinstance(raw_accounts, dict):
@@ -159,6 +179,8 @@ def normalize_user_record(user_obj, user_id):
         "cooldown_enabled": cooldown_enabled,
         "cooldown_attempts": cooldown_attempts,
         "cooldown_minutes": cooldown_minutes,
+        "fragment_enabled": fragment_enabled,
+        "fragment_hash": fragment_hash,
         "accounts": clean_accounts,
         "channels": clean_channels
     }
@@ -323,12 +345,67 @@ def format_cooldown_label(u_data):
     return "معطلة ❌"
 
 
+def format_fragment_label(u_data):
+    if u_data.get("fragment_enabled", DEFAULT_FRAGMENT_ENABLED):
+        return "مفعل ✅ (فلتر أولي)"
+    return "معطل ❌"
+
+
+def check_fragment_sync(username, fragment_hash):
+    """
+    يرجع:
+    - True: يستحق التحقق والتثبيت عبر Telethon
+    - False: معروض في مزاد/مباع/مأخوذ على Fragment (نتخطاه سريعاً)
+    - None: تعذر الوصول للموقع (نرجع لفحص Telethon مباشرة)
+    """
+    frag_hash = (fragment_hash or DEFAULT_FRAGMENT_HASH).strip()
+    if not frag_hash:
+        return None
+
+    headers = {
+        "authority": "fragment.com",
+        "accept": "application/json, text/javascript, */*; q=0.01",
+        "accept-language": "ar-EG,ar;q=0.9,en-US;q=0.8,en;q=0.7",
+        "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "origin": "https://fragment.com",
+        "referer": f"https://fragment.com/?query={username}",
+        "user-agent": str(generate_user_agent()),
+        "x-requested-with": "XMLHttpRequest",
+    }
+    payload = {
+        "type": "usernames",
+        "sort": "",
+        "filter": "",
+        "query": username,
+        "method": "searchAuctions",
+    }
+    try:
+        resp = requests.post(
+            "https://fragment.com/api",
+            params={"hash": frag_hash},
+            cookies=FRAGMENT_COOKIES,
+            headers=headers,
+            data=payload,
+            timeout=5,
+        )
+        if resp.status_code != 200:
+            return None
+        text = resp.text or ""
+        if "Unavailable" in text:
+            return True
+        if any(k in text for k in ("For sale", "On auction", "Sold", "Taken")):
+            return False
+        return True
+    except Exception:
+        return None
+
+
 # ================= متغيرات التشغيل بالذاكرة =================
 user_states = {}
-active_tasks = {}       # user_id -> {task_key: asyncio.Task}
-live_logs = {}          # user_id -> {task_key: dict}
+active_tasks = {}
+live_logs = {}
 found_cache = set()
-user_tested_cache = {}  # user_id -> deque(maxlen=4000) لمنع تكرار نفس اليوزر بين القنوات والحسابات
+user_tested_cache = {}
 
 bot = TelegramClient("bot_session", DEFAULT_API_ID, DEFAULT_API_HASH)
 
@@ -600,7 +677,7 @@ async def sniper_worker(user_id, phone, acc_info):
                     batch_counter = 0
                     now_str = datetime.now().strftime("%H:%M:%S")
                     live_logs[user_id][log_key]["status"] = f"💤 في هدنة ({rest_mins:g} دقيقة)..."
-                    live_logs[user_id][log_key]["history"].appendleft(f"💤 دخل هدنة {rest_mins:g}د بعد {max_batch} محاولة [{now_str}]")
+                    live_logs[user_id][log_key]["history"].appendleft(f"💤 هدنة {rest_mins:g}د بعد {max_batch} محاولة [{now_str}]")
                     await asyncio.sleep(rest_mins * 60)
                     live_logs[user_id][log_key]["status"] = "شغال يصيد (حساب) 🟢"
 
@@ -614,6 +691,13 @@ async def sniper_worker(user_id, phone, acc_info):
             live_logs[user_id][log_key]["attempts"] += 1
             batch_counter += 1
             now_str = datetime.now().strftime("%H:%M:%S")
+
+            if u_cfg.get("fragment_enabled", DEFAULT_FRAGMENT_ENABLED):
+                frag_ok = await asyncio.to_thread(check_fragment_sync, username, u_cfg.get("fragment_hash"))
+                if frag_ok is False:
+                    live_logs[user_id][log_key]["history"].appendleft(f"⏭️ @{username} [{pattern}] (تخطي Fragment) [{now_str}]")
+                    await asyncio.sleep(0.15)
+                    continue
 
             try:
                 is_avail = await client(AccountCheckUsernameRequest(username))
@@ -779,8 +863,6 @@ async def channel_sniper_worker(user_id, phone, acc_info, ch_id, ch_info):
             user_patterns = u_cfg.get("patterns") or [DEFAULT_PATTERN]
             pattern = random.choice(user_patterns)
             auto_claim = u_cfg.get("auto_claim", True)
-
-            # يختار يوزر عشوائي غير مجرب في أي قناة أخرى
             username = pick_unique_username(user_id, pattern)
 
             live_logs[user_id][log_key]["current"] = f"@{username}"
@@ -788,6 +870,13 @@ async def channel_sniper_worker(user_id, phone, acc_info, ch_id, ch_info):
             live_logs[user_id][log_key]["attempts"] += 1
             batch_counter += 1
             now_str = datetime.now().strftime("%H:%M:%S")
+
+            if u_cfg.get("fragment_enabled", DEFAULT_FRAGMENT_ENABLED):
+                frag_ok = await asyncio.to_thread(check_fragment_sync, username, u_cfg.get("fragment_hash"))
+                if frag_ok is False:
+                    live_logs[user_id][log_key]["history"].appendleft(f"⏭️ @{username} [{pattern}] (تخطي Fragment) [{now_str}]")
+                    await asyncio.sleep(0.15)
+                    continue
 
             try:
                 is_avail = await client(ChannelCheckUsernameRequest(channel=input_channel, username=username))
@@ -1091,6 +1180,7 @@ def get_main_menu(user_id):
         f"🏆 **اليوزرات المصيدة:** `{u_data.get('sniped_count', 0)}`\n"
         f"📱 **الأرقام:** `{acc_count}` | 📢 **القنوات:** `{ch_count}` (محدد: `{ch_selected}`)\n"
         f"⚡ **العمليات النشطة الآن:** `{running_count}`\n"
+        f"🌐 **فلتر Fragment:** {format_fragment_label(u_data)}\n"
         f"🔣 **الأنماط ({len(patterns_list)}) [عشوائي]:** `{patterns_preview}`\n"
         f"⏱️ **الفاصل بين التجارب:** {format_delay_label(u_data)}\n"
         f"💤 **نظام الهدنة:** {format_cooldown_label(u_data)}\n"
@@ -1100,15 +1190,39 @@ def get_main_menu(user_id):
     buttons = [
         [Button.inline("🚀 صيد على الحسابات", b"start_snipe_menu"), Button.inline("📢 صيد على القنوات", b"start_channels_menu")],
         [Button.inline("🛑 إيقاف كل الصيد", b"stop_snipe"), Button.inline("📡 Live Check", b"live_check")],
-        [Button.inline("🔣 الأنماط (متعدد)", b"set_pattern"), Button.inline("⏱️ الفاصل الزمني", b"delay_menu")],
-        [Button.inline("💤 الهدنة (الاستراحة)", b"cooldown_menu"), Button.inline("⚙️ التثبيت التلقائي", b"toggle_claim")],
-        [Button.inline("📲 تسجيل رقم", b"add_account"), Button.inline("🔑 API الحساب", b"account_api_menu")],
-        [Button.inline("📱 إدارة أرقامي", b"manage_accounts"), Button.inline("📢 إدارة القنوات", b"channels_menu")]
+        [Button.inline("🌐 فلتر Fragment", b"fragment_menu"), Button.inline("🔣 الأنماط (متعدد)", b"set_pattern")],
+        [Button.inline("⏱️ الفاصل الزمني", b"delay_menu"), Button.inline("💤 الهدنة (الاستراحة)", b"cooldown_menu")],
+        [Button.inline("⚙️ التثبيت التلقائي", b"toggle_claim"), Button.inline("📲 تسجيل رقم", b"add_account")],
+        [Button.inline("🔑 API الحساب", b"account_api_menu"), Button.inline("📱 إدارة أرقامي", b"manage_accounts")],
+        [Button.inline("📢 إدارة القنوات", b"channels_menu")]
     ]
 
     if user_id == OWNER_ID:
         buttons.append([Button.inline("👑 لوحة تحكم الأونر (المفاتيح والمستخدمين)", b"owner_panel")])
 
+    return text, buttons
+
+
+def get_fragment_menu(user_id):
+    uid = str(user_id)
+    ensure_user(user_id)
+    u_data = db["users"][uid]
+    enabled = u_data.get("fragment_enabled", DEFAULT_FRAGMENT_ENABLED)
+    frag_hash = u_data.get("fragment_hash", DEFAULT_FRAGMENT_HASH)
+
+    toggle_text = "🔴 إيقاف فلتر Fragment" if enabled else "🟢 تفعيل فلتر Fragment"
+    text = (
+        "🌐 **إعدادات فلتر Fragment (المرحلة الأولى السريعة)**\n\n"
+        f"▪️ **الحالة:** {format_fragment_label(u_data)}\n"
+        f"▪️ **Hash الحالي:** `{frag_hash}`\n\n"
+        "• يفحص اليوزر أولاً على Fragment لتصفية المعروض في المزادات/المأخوذ قبل إرساله لفحص `Telethon` والتثبيت.\n"
+        "• لو الموقع غيّر الـ `hash`، اضغط **✏️ تحديث Fragment Hash**."
+    )
+    buttons = [
+        [Button.inline(toggle_text, b"toggle_fragment")],
+        [Button.inline("✏️ تحديث Fragment Hash", b"set_fragment_hash")],
+        [Button.inline("🔙 رجوع للقائمة الرئيسية", b"main_menu")]
+    ]
     return text, buttons
 
 
@@ -1331,7 +1445,19 @@ async def message_handler(event):
 
     state = state_info.get("state")
 
-    if state == "awaiting_channel_input":
+    if state == "awaiting_fragment_hash":
+        new_hash = re.sub(r"[^a-zA-Z0-9]", "", (event.text or "").strip())
+        if len(new_hash) < 6:
+            await event.respond("❌ الـ `hash` غير صحيح، أرسله كما يظهر في رابط Fragment API:")
+            return
+        ensure_user(user_id)
+        db["users"][str(user_id)]["fragment_hash"] = new_hash
+        save_data(db)
+        user_states.pop(user_id, None)
+        text, buttons = get_fragment_menu(user_id)
+        await event.respond(f"✅ **تم تحديث Fragment Hash إلى:** `{new_hash}`\n\n{text}", buttons=buttons)
+
+    elif state == "awaiting_channel_input":
         raw_lines = [ln.strip() for ln in re.split(r"[\n,،]+", event.text or "") if ln.strip()]
         if not raw_lines:
             await event.respond("❌ أرسل يوزر القناة (مثل `@mychannel`) أو رابطها أو الـ ID الخاص بها:")
@@ -1650,6 +1776,27 @@ async def callback_handler(event):
                 await _safe_disconnect(st["client"])
             text, buttons = get_main_menu(user_id)
             await event.edit(text, buttons=buttons)
+
+        # ---- فلتر Fragment ----
+        elif data == "fragment_menu":
+            user_states.pop(user_id, None)
+            text, buttons = get_fragment_menu(user_id)
+            await event.edit(text, buttons=buttons)
+
+        elif data == "toggle_fragment":
+            curr = db["users"][uid].get("fragment_enabled", DEFAULT_FRAGMENT_ENABLED)
+            db["users"][uid]["fragment_enabled"] = not curr
+            save_data(db)
+            text, buttons = get_fragment_menu(user_id)
+            await event.edit(text, buttons=buttons)
+
+        elif data == "set_fragment_hash":
+            user_states[user_id] = {"state": "awaiting_fragment_hash"}
+            await event.edit(
+                "✏️ **تحديث Fragment Hash**\n\n"
+                "أرسل الآن قيمة `hash` الجديدة لـ `fragment.com/api`:",
+                buttons=[[Button.inline("❌ إلغاء", b"fragment_menu")]]
+            )
 
         # ---- إدارة القنوات ----
         elif data == "channels_menu":
